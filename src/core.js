@@ -1,0 +1,1128 @@
+/*
+ * Resin Helper – analysis core for Elegoo .goo sliced files.
+ * Runs in the browser (main thread + Web Worker) and in Node (for tests).
+ *
+ * Layers are never expanded to full bitmaps: each layer is decoded straight
+ * from the RLE stream into horizontal "runs" of solid pixels, and every check
+ * works on those runs, so even 16K screens stay fast and light on memory.
+ */
+(function (root) {
+  'use strict';
+
+  const MAGIC = [0x07, 0x00, 0x00, 0x00, 0x44, 0x4C, 0x50, 0x00];
+  const HEADER_READ_BYTES = 200000;
+  const LAYERDEF_SIZE = 70;
+
+  const DEFAULT_OPTS = {
+    threshold: 128,             // grey value at or above which a pixel counts as cured
+    islandMinArea: 0.02,        // mm²  – ignore specks smaller than this
+    weakMinArea: 5,             // mm²  – only judge support strength for parts at least this big
+    peelMode: 'auto',           // 'auto' | 'tilt' | 'lift'  (auto: tilt for "Ultra" printers)
+    tiltAxis: 'worst',          // 'worst' | 'x' | 'y'  – direction the peel line sweeps across the screen
+    strengthFactor: 1,          // calibration multiplier on support strength (1 = uncalibrated default)
+    minSafety: 1,               // flag parts whose estimated safety factor is below this
+    liftRefSpeed: 60,           // mm/min – lift speed the straight-lift model is normalised to
+    cellMm: 0.4,                // grid size for the straight-lift suction model
+    overhangCheckMinArea: 0.3,  // mm²  – new (unsupported) area needed before measuring distance
+    overhangMaxDist: 1.5,       // mm   – new area further than this from the layer below is flagged
+    jumpMinArea: 150,           // mm²  – minimum increase for an area-jump warning
+    jumpPct: 100,               // %    – and the layer must grow by at least this much
+    cupMinArea: 4,              // mm²  – hollow cross-section that can create suction
+    cupMinDepth: 0.5,           // mm   – shallower hollows (e.g. raft lattice openings) are ignored
+    supportReach: 2.5,          // mm   – underside further than this from any support needs one
+    selfSupportAngle: 22,       // deg  – undersides steeper than this hold themselves up
+    supportMinArea: 1.5,        // mm²  – ignore smaller unsupported patches
+    weakSelfSupportAngle: 60,   // deg  – on parts flagged as weakly supported, only steeper slopes count
+    coverageCell: 0.25,         // mm   – grid size for the support-coverage check
+    trapMinVolume: 2,           // mm³  – enclosed volume worth reporting
+    maxIssues: 3000,
+  };
+
+  // ---------------------------------------------------------------- header
+  function readStr(dv, off, len) {
+    let s = '';
+    for (let i = 0; i < len; i++) {
+      const c = dv.getUint8(off + i);
+      if (!c) break;
+      s += String.fromCharCode(c);
+    }
+    return s.trim();
+  }
+
+  function parseHeader(buf) {
+    const dv = new DataView(buf);
+    if (buf.byteLength < 195500) throw new Error('File is too small to be a .goo file.');
+    let o = 0;
+    const h = {};
+    const str = (n) => { const s = readStr(dv, o, n); o += n; return s; };
+    const u8 = () => dv.getUint8(o++);
+    const u16 = () => { const v = dv.getUint16(o, false); o += 2; return v; };
+    const u32 = () => { const v = dv.getUint32(o, false); o += 4; return v; };
+    const f32 = () => { const v = dv.getFloat32(o, false); o += 4; return v; };
+
+    h.version = str(4);
+    for (let i = 0; i < 8; i++) {
+      if (dv.getUint8(o + i) !== MAGIC[i]) throw new Error('This is not an Elegoo .goo file (header signature not found).');
+    }
+    o += 8;
+    h.softwareName = str(32); h.softwareVersion = str(24); h.fileCreateTime = str(24);
+    h.machineName = str(32); h.machineType = str(32); h.profileName = str(32);
+    h.antiAliasingLevel = u16(); h.greyLevel = u16(); h.blurLevel = u16();
+    h.smallPreviewOffset = o; o += 116 * 116 * 2 + 2;
+    h.bigPreviewOffset = o; o += 290 * 290 * 2 + 2;
+    h.layerCount = u32(); h.resolutionX = u16(); h.resolutionY = u16();
+    h.mirrorX = !!u8(); h.mirrorY = !!u8();
+    h.displayWidth = f32(); h.displayHeight = f32(); h.machineZ = f32(); h.layerHeight = f32(); h.exposureTime = f32();
+    h.delayMode = u8();
+    h.lightOffDelay = f32(); h.bottomWaitTimeAfterCure = f32(); h.bottomWaitTimeAfterLift = f32(); h.bottomWaitTimeBeforeCure = f32();
+    h.waitTimeAfterCure = f32(); h.waitTimeAfterLift = f32(); h.waitTimeBeforeCure = f32();
+    h.bottomExposureTime = f32(); h.bottomLayerCount = u32();
+    h.bottomLiftHeight = f32(); h.bottomLiftSpeed = f32(); h.liftHeight = f32(); h.liftSpeed = f32();
+    h.bottomRetractHeight = f32(); h.bottomRetractSpeed = f32(); h.retractHeight = f32(); h.retractSpeed = f32();
+    h.bottomLiftHeight2 = f32(); h.bottomLiftSpeed2 = f32(); h.liftHeight2 = f32(); h.liftSpeed2 = f32();
+    h.bottomRetractHeight2 = f32(); h.bottomRetractSpeed2 = f32(); h.retractHeight2 = f32(); h.retractSpeed2 = f32();
+    h.bottomLightPWM = u16(); h.lightPWM = u16(); h.perLayerSettings = !!u8();
+    h.printTime = u32(); h.volume = f32(); h.materialGrams = f32(); h.materialCost = f32();
+    h.currency = str(8); h.layerDefAddress = u32(); h.grayScaleLevel = u8(); h.transitionLayerCount = u16();
+    h.headerSize = o;
+    if (!h.resolutionX || !h.resolutionY || !h.layerCount) throw new Error('Header has an empty resolution or layer count.');
+    return h;
+  }
+
+  // 290×290 RGB565 big-endian preview → RGBA bytes
+  function decodePreview(buf, h, big) {
+    const size = big ? 290 : 116;
+    const off = big ? h.bigPreviewOffset : h.smallPreviewOffset;
+    const dv = new DataView(buf);
+    const out = new Uint8ClampedArray(size * size * 4);
+    for (let i = 0; i < size * size; i++) {
+      const v = dv.getUint16(off + i * 2, false);
+      out[i * 4] = ((v >> 11) & 31) * 255 / 31;
+      out[i * 4 + 1] = ((v >> 5) & 63) * 255 / 63;
+      out[i * 4 + 2] = (v & 31) * 255 / 31;
+      out[i * 4 + 3] = 255;
+    }
+    return { width: size, height: size, data: out };
+  }
+
+  // ---------------------------------------------------------------- layer index
+  function u32be(b, o) { return ((b[o] << 24) >>> 0) + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3]; }
+
+  function validLayerAt(bytes, off) {
+    if (off < 0 || off + LAYERDEF_SIZE > bytes.length) return false;
+    if (bytes[off + 64] !== 0x0D || bytes[off + 65] !== 0x0A) return false;
+    const len = u32be(bytes, off + 66);
+    if (off + LAYERDEF_SIZE + len + 2 > bytes.length) return false;
+    if (len > 3 && bytes[off + LAYERDEF_SIZE] !== 0x55) return false;
+    return true;
+  }
+
+  function indexLayers(buf, h) {
+    const bytes = new Uint8Array(buf);
+    const dv = new DataView(buf);
+    let start = -1;
+    for (const c of [h.layerDefAddress, h.headerSize]) {
+      if (validLayerAt(bytes, c)) { start = c; break; }
+    }
+    if (start < 0) {
+      for (let c = h.headerSize - 256; c < h.headerSize + 8192; c++) {
+        if (validLayerAt(bytes, c)) { start = c; break; }
+      }
+    }
+    if (start < 0) throw new Error('Could not find the layer data in this file.');
+    const n = h.layerCount;
+    const L = {
+      dataOff: new Float64Array(n), dataLen: new Uint32Array(n),
+      posZ: new Float32Array(n), exposure: new Float32Array(n),
+      liftHeight: new Float32Array(n), liftSpeed: new Float32Array(n), pwm: new Uint16Array(n),
+    };
+    let o = start;
+    for (let i = 0; i < n; i++) {
+      if (!validLayerAt(bytes, o)) throw new Error('Layer ' + i + ' is damaged or truncated (byte ' + o + ').');
+      L.posZ[i] = dv.getFloat32(o + 6, false);
+      L.exposure[i] = dv.getFloat32(o + 10, false);
+      L.liftHeight[i] = dv.getFloat32(o + 30, false);
+      L.liftSpeed[i] = dv.getFloat32(o + 34, false);
+      L.pwm[i] = dv.getUint16(o + 62, false);
+      const len = u32be(bytes, o + 66);
+      L.dataOff[i] = o + LAYERDEF_SIZE;
+      L.dataLen[i] = len;
+      o += LAYERDEF_SIZE + len + 2;
+    }
+    return L;
+  }
+
+  // ---------------------------------------------------------------- runs
+  class Runs {
+    constructor(cap) {
+      this.cap = cap || 1024; this.n = 0;
+      this.y = new Int32Array(this.cap); this.x0 = new Int32Array(this.cap); this.x1 = new Int32Array(this.cap);
+      this.rowPtr = null; this.minY = 0; this.maxY = -1; this.checksumOk = true;
+    }
+    push(y, a, b) {
+      if (this.n === this.cap) {
+        const c = this.cap * 2;
+        const ny = new Int32Array(c); ny.set(this.y); this.y = ny;
+        const n0 = new Int32Array(c); n0.set(this.x0); this.x0 = n0;
+        const n1 = new Int32Array(c); n1.set(this.x1); this.x1 = n1;
+        this.cap = c;
+      }
+      this.y[this.n] = y; this.x0[this.n] = a; this.x1[this.n] = b; this.n++;
+    }
+    finalize(H) {
+      const rp = new Int32Array(H + 2);
+      let k = 0;
+      for (let y = 0; y <= H + 1; y++) {
+        while (k < this.n && this.y[k] < y) k++;
+        rp[y] = k;
+      }
+      this.rowPtr = rp;
+      if (this.n) { this.minY = this.y[0]; this.maxY = this.y[this.n - 1]; }
+      return this;
+    }
+  }
+
+  // Decode one layer's RLE stream into runs of pixels >= threshold.
+  function decodeRuns(bytes, off, len, W, H, thr) {
+    const R = new Runs(1024);
+    if (len <= 3) return R.finalize(H);
+    if (bytes[off] !== 0x55) throw new Error('Layer image data does not start with the expected marker.');
+    const last = off + len - 1;
+    const total = W * H;
+    let sum = 0;
+    for (let k = off + 1; k < last; k++) sum += bytes[k];
+    R.checksumOk = ((~sum) & 0xFF) === bytes[last];
+
+    let i = off + 1, p = 0, prev = 0;
+    while (i < last && p < total) {
+      const b = bytes[i];
+      const t = b >> 6;
+      let color, stride;
+      if (t === 2) {
+        const d = b & 15, dt = (b >> 4) & 3;
+        color = (dt & 2) ? prev - d : prev + d;
+        if (dt & 1) stride = bytes[++i]; else stride = 1;
+        i++;
+      } else {
+        if (t === 0) color = 0; else if (t === 3) color = 255; else color = bytes[++i];
+        const nib = b & 15, lt = (b >> 4) & 3;
+        if (lt === 0) stride = nib;
+        else if (lt === 1) { stride = (bytes[i + 1] << 4) + nib; i += 1; }
+        else if (lt === 2) { stride = (bytes[i + 1] << 12) + (bytes[i + 2] << 4) + nib; i += 2; }
+        else { stride = (bytes[i + 1] << 20) + (bytes[i + 2] << 12) + (bytes[i + 3] << 4) + nib; i += 3; }
+        i++;
+      }
+      prev = color;
+      if (stride <= 0) continue;
+      if (p + stride > total) stride = total - p;
+      if (color >= thr) {
+        let a = p;
+        const e = p + stride;
+        while (a < e) {
+          const y = (a / W) | 0;
+          const rs = y * W;
+          const ee = e < rs + W ? e : rs + W;
+          const x0 = a - rs, x1 = ee - rs;
+          const n = R.n;
+          if (n > 0 && R.y[n - 1] === y && R.x1[n - 1] === x0) R.x1[n - 1] = x1;
+          else R.push(y, x0, x1);
+          a = ee;
+        }
+      }
+      p += stride;
+    }
+    return R.finalize(H);
+  }
+
+  // ---------------------------------------------------------------- connected components
+  function makeUF(n) {
+    const par = new Int32Array(n);
+    for (let i = 0; i < n; i++) par[i] = i;
+    const find = (a) => { while (par[a] !== a) { par[a] = par[par[a]]; a = par[a]; } return a; };
+    const uni = (a, b) => { a = find(a); b = find(b); if (a !== b) { if (a < b) par[b] = a; else par[a] = b; } };
+    return { find, uni };
+  }
+
+  // eight = true → 8-connectivity (solids), false → 4-connectivity (background)
+  function label(R, eight) {
+    const n = R.n, { rowPtr, x0, x1 } = R;
+    const uf = makeUF(n);
+    for (let y = R.minY; y < R.maxY; y++) {
+      let i = rowPtr[y], j = rowPtr[y + 1];
+      const ie = rowPtr[y + 1], je = rowPtr[y + 2];
+      while (i < ie && j < je) {
+        const touch = eight ? (x0[j] <= x1[i] && x0[i] <= x1[j]) : (x0[j] < x1[i] && x0[i] < x1[j]);
+        if (touch) uf.uni(i, j);
+        if (x1[i] < x1[j]) i++; else j++;
+      }
+    }
+    const comp = new Int32Array(n);
+    const map = new Int32Array(n).fill(-1);
+    let nc = 0;
+    for (let i = 0; i < n; i++) {
+      const r = uf.find(i);
+      if (map[r] < 0) map[r] = nc++;
+      comp[i] = map[r];
+    }
+    const area = new Float64Array(nc);
+    const bx0 = new Int32Array(nc).fill(0x7fffffff), by0 = new Int32Array(nc).fill(0x7fffffff);
+    const bx1 = new Int32Array(nc).fill(-1), by1 = new Int32Array(nc).fill(-1);
+    for (let i = 0; i < n; i++) {
+      const c = comp[i];
+      area[c] += x1[i] - x0[i];
+      if (x0[i] < bx0[c]) bx0[c] = x0[i];
+      if (x1[i] > bx1[c]) bx1[c] = x1[i];
+      const y = R.y[i];
+      if (y < by0[c]) by0[c] = y;
+      if (y > by1[c]) by1[c] = y;
+    }
+    return { comp, nc, area, bx0, by0, bx1, by1 };
+  }
+
+  // Background (empty) runs between solid runs, rows minY..maxY only.
+  // Rows outside that band are completely empty, so anything touching the band edge is "outside".
+  function buildBackground(R, W, H) {
+    const B = new Runs(R.n + (R.maxY - R.minY + 1) + 16);
+    for (let y = R.minY; y <= R.maxY; y++) {
+      let prevEnd = 0;
+      for (let i = R.rowPtr[y]; i < R.rowPtr[y + 1]; i++) {
+        if (R.x0[i] > prevEnd) B.push(y, prevEnd, R.x0[i]);
+        prevEnd = R.x1[i];
+      }
+      if (prevEnd < W) B.push(y, prevEnd, W);
+    }
+    B.finalize(H);
+    const lab = label(B, false);
+    const outside = new Uint8Array(lab.nc);
+    for (let i = 0; i < B.n; i++) {
+      if (B.x0[i] === 0 || B.x1[i] === W || B.y[i] === R.minY || B.y[i] === R.maxY) outside[lab.comp[i]] = 1;
+    }
+    lab.outside = outside;
+    return { B, lab };
+  }
+
+  // Overlap (same pixels) between two run sets, reported per component pair.
+  function overlapPairs(A, compA, P, compP, cb) {
+    if (!A.n || !P.n) return;
+    const y0 = Math.max(A.minY, P.minY), y1 = Math.min(A.maxY, P.maxY);
+    for (let y = y0; y <= y1; y++) {
+      let i = A.rowPtr[y], j = P.rowPtr[y];
+      const ie = A.rowPtr[y + 1], je = P.rowPtr[y + 1];
+      while (i < ie && j < je) {
+        const s = A.x0[i] > P.x0[j] ? A.x0[i] : P.x0[j];
+        const e = A.x1[i] < P.x1[j] ? A.x1[i] : P.x1[j];
+        if (e > s) cb(compA[i], compP[j], e - s);
+        if (A.x1[i] < P.x1[j]) i++; else j++;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- overhang distance
+  // Distance (mm) from this layer's new, unsupported pixels of component c to the
+  // part of c that does rest on the layer below. Computed on a coarse grid.
+  function overhangDistance(R, comp, c, bb, P, pxMm, pyMm, thrMm) {
+    const pxAvg = (pxMm + pyMm) / 2;
+    let cell = Math.max(1, Math.round(0.1 / pxAvg));
+    const bw = bb.x1 - bb.x0, bh = bb.y1 - bb.y0 + 1;
+    while (Math.ceil(bw / cell) * Math.ceil(bh / cell) > 1200000) cell = Math.ceil(cell * 1.5);
+    const gw = Math.ceil(bw / cell), gh = Math.ceil(bh / cell);
+    const INF = 1e9;
+    const dist = new Float32Array(gw * gh).fill(INF);
+    const isNew = new Uint8Array(gw * gh);
+    let anySupport = false;
+    const mark = (gy, a, b, sup) => {
+      const cx0 = ((a - bb.x0) / cell) | 0, cx1 = ((b - 1 - bb.x0) / cell) | 0;
+      const row = gy * gw;
+      if (sup) { for (let cx = cx0; cx <= cx1; cx++) dist[row + cx] = 0; anySupport = true; }
+      else for (let cx = cx0; cx <= cx1; cx++) isNew[row + cx] = 1;
+    };
+    for (let y = bb.y0; y <= bb.y1; y++) {
+      const gy = ((y - bb.y0) / cell) | 0;
+      const hasP = P && P.n && y >= P.minY && y <= P.maxY;
+      let j = hasP ? P.rowPtr[y] : 0;
+      const je = hasP ? P.rowPtr[y + 1] : 0;
+      for (let i = R.rowPtr[y]; i < R.rowPtr[y + 1]; i++) {
+        if (comp[i] !== c) continue;
+        const a = R.x0[i], e = R.x1[i];
+        while (j < je && P.x1[j] <= a) j++;
+        let k = j, cur = a;
+        while (k < je && P.x0[k] < e) {
+          const s = P.x0[k] > a ? P.x0[k] : a;
+          const t = P.x1[k] < e ? P.x1[k] : e;
+          if (s > cur) mark(gy, cur, s, false);
+          if (t > s) mark(gy, s, t, true);
+          cur = t > cur ? t : cur;
+          if (P.x1[k] <= e) k++; else break;
+        }
+        if (cur < e) mark(gy, cur, e, false);
+      }
+    }
+    if (!anySupport) return { maxMm: Infinity, box: null };
+    const D = 1.4142;
+    for (let y = 0; y < gh; y++) {
+      for (let x = 0; x < gw; x++) {
+        const k = y * gw + x;
+        let d = dist[k];
+        if (d === 0) continue;
+        if (x > 0 && dist[k - 1] + 1 < d) d = dist[k - 1] + 1;
+        if (y > 0) {
+          if (dist[k - gw] + 1 < d) d = dist[k - gw] + 1;
+          if (x > 0 && dist[k - gw - 1] + D < d) d = dist[k - gw - 1] + D;
+          if (x < gw - 1 && dist[k - gw + 1] + D < d) d = dist[k - gw + 1] + D;
+        }
+        dist[k] = d;
+      }
+    }
+    for (let y = gh - 1; y >= 0; y--) {
+      for (let x = gw - 1; x >= 0; x--) {
+        const k = y * gw + x;
+        let d = dist[k];
+        if (d === 0) continue;
+        if (x < gw - 1 && dist[k + 1] + 1 < d) d = dist[k + 1] + 1;
+        if (y < gh - 1) {
+          if (dist[k + gw] + 1 < d) d = dist[k + gw] + 1;
+          if (x < gw - 1 && dist[k + gw + 1] + D < d) d = dist[k + gw + 1] + D;
+          if (x > 0 && dist[k + gw - 1] + D < d) d = dist[k + gw - 1] + D;
+        }
+        dist[k] = d;
+      }
+    }
+    const cellMm = cell * pxAvg;
+    let maxMm = 0, fx0 = Infinity, fy0 = Infinity, fx1 = -1, fy1 = -1;
+    for (let k = 0; k < gw * gh; k++) {
+      if (!isNew[k]) continue;
+      const mm = dist[k] * cellMm;
+      if (mm > maxMm) maxMm = mm;
+      if (mm >= thrMm) {
+        const x = k % gw, y = (k / gw) | 0;
+        if (x < fx0) fx0 = x; if (x > fx1) fx1 = x;
+        if (y < fy0) fy0 = y; if (y > fy1) fy1 = y;
+      }
+    }
+    const box = fx1 < 0 ? null : {
+      x0: bb.x0 + fx0 * cell, y0: bb.y0 + fy0 * cell,
+      x1: Math.min(bb.x1, bb.x0 + (fx1 + 1) * cell), y1: Math.min(bb.y1, bb.y0 + (fy1 + 1) * cell - 1),
+    };
+    return { maxMm, box };
+  }
+
+  // ---------------------------------------------------------------- peel models
+  // Relative peel load per part. Units are model-specific "load index" values; the
+  // safety factor turns them into a margin using an (uncalibrated) strength constant.
+  const STRENGTH_BASE = {
+    tilt: 13,    // index per mm of peel-line width, per mm² of support  (SF≈1 ≈ 20 mm wide part on 1.5 mm²)
+    lift: 3700,  // suction index per mm² of support (SF≈1 ≈ Ø20 mm disc on 1.5 mm² at the reference speed)
+  };
+
+  // Tilt release: the film comes away along a line sweeping across the layer, so the peak
+  // pull follows the widest cross-section along that line, not the total area.
+  function tiltLoads(R, S, pxMm, pyMm, W, minPx, axis) {
+    const nc = S.nc;
+    const load = new Float64Array(nc);
+    const rows = new Array(nc), cols = new Array(nc);
+    for (let c = 0; c < nc; c++) {
+      if (S.area[c] < minPx) continue;
+      rows[c] = new Float64Array(S.by1[c] - S.by0[c] + 1);
+      cols[c] = new Int32Array(S.bx1[c] - S.bx0[c] + 2);
+    }
+    const colAll = new Int32Array(W + 2);
+    let rowMax = 0, curY = -1, curSum = 0;
+    for (let i = 0; i < R.n; i++) {
+      const y = R.y[i], a = R.x0[i], b = R.x1[i], c = S.comp[i];
+      if (y !== curY) { if (curSum > rowMax) rowMax = curSum; curY = y; curSum = 0; }
+      curSum += b - a;
+      colAll[a]++; colAll[b]--;
+      if (rows[c]) { rows[c][y - S.by0[c]] += b - a; cols[c][a - S.bx0[c]]++; cols[c][b - S.bx0[c]]--; }
+    }
+    if (curSum > rowMax) rowMax = curSum;
+    let colMax = 0, run = 0;
+    for (let x = 0; x <= W; x++) { run += colAll[x]; if (run > colMax) colMax = run; }
+    const pick = (alongX, alongY) => axis === 'x' ? alongX : axis === 'y' ? alongY : Math.max(alongX, alongY);
+    // alongX: peel line sweeps along X (line parallel to Y) → column counts; alongY → row sums
+    const layerLoad = pick(colMax * pyMm, rowMax * pxMm);
+    for (let c = 0; c < nc; c++) {
+      if (!rows[c]) continue;
+      let rm = 0; for (const v of rows[c]) if (v > rm) rm = v;
+      let cm = 0, r = 0; for (const v of cols[c]) { r += v; if (r > cm) cm = r; }
+      load[c] = pick(cm * pyMm, rm * pxMm);
+    }
+    return { load, layerLoad };
+  }
+
+  // Straight lift: viscous suction (Stefan adhesion). Resin can only refill the gap from the
+  // edges, so the pull is ∫φ dA with ∇²φ = −1 inside the layer and φ = 0 on its edges —
+  // a solid disc pulls ~R⁴, a thin ring hardly at all. Solved on a coarse grid, warm-started
+  // from the previous layer, plus a small term proportional to area for film adhesion.
+  class SuctionGrid {
+    constructor(W, H, pxMm, pyMm, cellMm) {
+      let sx = Math.max(1, Math.round(cellMm / pxMm)), sy = Math.max(1, Math.round(cellMm / pyMm));
+      while (Math.ceil(W / sx) * Math.ceil(H / sy) > 600000) { sx++; sy++; }
+      this.sx = sx; this.sy = sy; this.gw = Math.ceil(W / sx); this.gh = Math.ceil(H / sy);
+      this.hx = sx * pxMm; this.hy = sy * pyMm; this.H = H;
+      const n = this.gw * this.gh;
+      this.phi = new Float32Array(n); this.stamp = new Int32Array(n).fill(-2); this.cellComp = new Int32Array(n);
+    }
+    update(L, R, S) {
+      const { sx, sy, gw, gh, phi, stamp, cellComp } = this;
+      const list = [];
+      let fresh = 0;
+      for (let gy = 0; gy < gh && R.n; gy++) {
+        const y = Math.min(this.H - 1, gy * sy + (sy >> 1));
+        if (y < R.minY || y > R.maxY) continue;
+        for (let i = R.rowPtr[y]; i < R.rowPtr[y + 1]; i++) {
+          const cx0 = Math.max(0, Math.ceil((R.x0[i] - (sx >> 1)) / sx));
+          const cx1 = Math.min(gw - 1, Math.floor((R.x1[i] - 1 - (sx >> 1)) / sx));
+          for (let cx = cx0; cx <= cx1; cx++) {
+            const k = gy * gw + cx;
+            if (stamp[k] !== L - 1) { phi[k] = 0; fresh++; }
+            stamp[k] = L; cellComp[k] = S.comp[i]; list.push(k);
+          }
+        }
+      }
+      const hx2 = this.hx * this.hx, hy2 = this.hy * this.hy;
+      const den = 2 * (hx2 + hy2), src = hx2 * hy2;
+      const sweeps = fresh > list.length * 0.05 ? Math.min(300, 20 + 2 * Math.ceil(Math.sqrt(fresh))) : 10;
+      const w = 1.8;
+      for (let it = 0; it < sweeps; it++) {
+        for (let q = 0; q < list.length; q++) {
+          const k = list[q], x = k % gw;
+          const e = x < gw - 1 && stamp[k + 1] === L ? phi[k + 1] : 0;
+          const wv = x > 0 && stamp[k - 1] === L ? phi[k - 1] : 0;
+          const nv = k >= gw && stamp[k - gw] === L ? phi[k - gw] : 0;
+          const sv = k + gw < gw * gh && stamp[k + gw] === L ? phi[k + gw] : 0;
+          const g = (hy2 * (e + wv) + hx2 * (nv + sv) + src) / den;
+          phi[k] += w * (g - phi[k]);
+        }
+      }
+      const suction = new Float64Array(S.nc);
+      const cellA = this.hx * this.hy;
+      for (let q = 0; q < list.length; q++) suction[cellComp[list[q]]] += phi[list[q]] * cellA;
+      return suction;
+    }
+  }
+
+  // ---------------------------------------------------------------- grouping
+  function near(a, b, m) {
+    return a.x0 - m <= b.x1 && b.x0 - m <= a.x1 && a.y0 - m <= b.y1 && b.y0 - m <= a.y1;
+  }
+  function unionBox(a, b) {
+    return { x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0), x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1) };
+  }
+
+  class Grouper {
+    constructor(margin) { this.margin = margin; this.open = {}; this.groups = []; this.layer = -1; }
+    add(r) {
+      if (r.layer !== this.layer) {
+        for (const t in this.open) this.open[t] = this.open[t].filter((g) => g.last >= r.layer - 1);
+        this.layer = r.layer;
+      }
+      const list = this.open[r.type] || (this.open[r.type] = []);
+      let g = null;
+      for (const c of list) {
+        if (c.last === r.layer && (near(c.curBox, r.bbox, this.margin) || (c.prevBox && near(c.prevBox, r.bbox, this.margin)))) { g = c; break; }
+        if (c.last === r.layer - 1 && near(c.curBox, r.bbox, this.margin)) { g = c; break; }
+      }
+      if (!g) {
+        g = { type: r.type, first: r.layer, last: r.layer, bbox: { ...r.bbox }, curBox: { ...r.bbox }, prevBox: null, layerBoxes: [], m: {} };
+        list.push(g); this.groups.push(g);
+      } else {
+        if (r.layer === g.last) g.curBox = unionBox(g.curBox, r.bbox);
+        else { g.prevBox = g.curBox; g.curBox = { ...r.bbox }; g.last = r.layer; }
+        g.bbox = unionBox(g.bbox, r.bbox);
+      }
+      g.layerBoxes.push([r.layer, r.bbox.x0, r.bbox.y0, r.bbox.x1, r.bbox.y1]);
+      for (const k in r.m) {
+        const v = r.m[k];
+        if (k === 'startsFree') g.m[k] = g.m[k] === undefined ? v : g.m[k];
+        else if (k.startsWith('min')) g.m[k] = g.m[k] === undefined ? v : Math.min(g.m[k], v);
+        else g.m[k] = g.m[k] === undefined ? v : Math.max(g.m[k], v);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- analysis
+  function analyze(buf, userOpts, onProgress) {
+    const opts = Object.assign({}, DEFAULT_OPTS, userOpts || {});
+    const t0 = Date.now();
+    const h = parseHeader(buf);
+    const idx = indexLayers(buf, h);
+    const bytes = new Uint8Array(buf);
+    const W = h.resolutionX, H = h.resolutionY, N = h.layerCount;
+    const pxMm = h.displayWidth / W, pyMm = h.displayHeight / H, pxArea = pxMm * pyMm;
+    const lh = h.layerHeight || (N > 1 ? idx.posZ[1] - idx.posZ[0] : 0.05);
+    const islandMinPx = Math.max(2, opts.islandMinArea / pxArea);
+    const ident = (h.machineName + ' ' + h.machineType).toLowerCase();
+    const peelMode = opts.peelMode === 'tilt' || opts.peelMode === 'lift' ? opts.peelMode : (/ultra|tilt/.test(ident) ? 'tilt' : 'lift');
+    const grid = peelMode === 'lift' ? new SuctionGrid(W, H, pxMm, pyMm, opts.cellMm) : null;
+    const strengthK = STRENGTH_BASE[peelMode] * opts.strengthFactor;
+    const loadMinPx = 1 / pxArea; // parts under 1 mm² carry negligible peel load
+    const peelLoad = new Float32Array(N), minSafety = new Float32Array(N).fill(Infinity);
+    const grouper = new Grouper(Math.ceil(2 / pxMm));
+    const areaMm2 = new Float32Array(N);
+    let rawCount = 0, truncated = false, checksumBad = 0;
+
+    const raw = (type, layer, bbox, m) => {
+      if (rawCount > opts.maxIssues * 40) { truncated = true; return; }
+      rawCount++;
+      grouper.add({ type, layer, bbox, m });
+    };
+
+    // cavity (hollow) tracking across layers
+    const cav = { par: [], vent: [], sealed: [], entries: [] };
+    const cavNew = (layer, sealed) => {
+      const id = cav.par.length;
+      cav.par.push(id); cav.vent.push(Infinity); cav.sealed.push(sealed); cav.entries.push([]);
+      return id;
+    };
+    const cavFind = (a) => { while (cav.par[a] !== a) { cav.par[a] = cav.par[cav.par[a]]; a = cav.par[a]; } return a; };
+    const cavUnion = (a, b) => {
+      a = cavFind(a); b = cavFind(b);
+      if (a === b) return a;
+      if (b < a) { const t = a; a = b; b = t; }
+      cav.par[b] = a;
+      cav.vent[a] = Math.min(cav.vent[a], cav.vent[b]);
+      cav.sealed[a] = cav.sealed[a] || cav.sealed[b];
+      const ea = cav.entries[a], eb = cav.entries[b];
+      for (let k = 0; k < eb.length; k++) ea.push(eb[k]);
+      cav.entries[b] = null;
+      return a;
+    };
+    const cavVent = (a, layer) => { a = cavFind(a); if (layer < cav.vent[a]) cav.vent[a] = layer; };
+
+    let P = null, PS = null, pAnch = null, pStr = null, PB = null, pHoleCav = null;
+    const mb = { x0: Infinity, y0: Infinity, x1: -1, y1: -1, l0: -1, l1: -1 };
+    let prevTot = 0;
+
+    for (let L = 0; L < N; L++) {
+      const R = decodeRuns(bytes, idx.dataOff[L], idx.dataLen[L], W, H, opts.threshold);
+      if (!R.checksumOk) checksumBad++;
+      const S = label(R, true);
+      if (R.n) {
+        if (mb.l0 < 0) mb.l0 = L;
+        mb.l1 = L;
+        if (R.minY < mb.y0) mb.y0 = R.minY;
+        if (R.maxY > mb.y1) mb.y1 = R.maxY;
+        for (let c = 0; c < S.nc; c++) { if (S.bx0[c] < mb.x0) mb.x0 = S.bx0[c]; if (S.bx1[c] > mb.x1) mb.x1 = S.bx1[c]; }
+      }
+      let tot = 0;
+      for (let c = 0; c < S.nc; c++) tot += S.area[c];
+      areaMm2[L] = tot * pxArea;
+
+      // ---- solid support analysis
+      const anch = new Uint8Array(S.nc), ovSum = new Float64Array(S.nc), strSum = new Float64Array(S.nc);
+      const strength = new Float64Array(S.nc);
+      if (L === 0) {
+        anch.fill(1);
+        for (let c = 0; c < S.nc; c++) strength[c] = S.area[c];
+      } else {
+        if (P) {
+          // total overlap per (current part, part below) pair first, then cap by the strength below
+          const pairs = new Map();
+          const K = PS.nc + 1;
+          overlapPairs(R, S.comp, P, PS.comp, (c, p, ov) => {
+            const key = c * K + p;
+            pairs.set(key, (pairs.get(key) || 0) + ov);
+          });
+          for (const [key, ov] of pairs) {
+            const c = Math.floor(key / K), p = key - c * K;
+            ovSum[c] += ov;
+            if (pAnch[p]) { anch[c] = 1; strSum[c] += Math.min(pStr[p], ov); }
+          }
+        }
+        for (let c = 0; c < S.nc; c++) strength[c] = Math.min(S.area[c], strSum[c]);
+      }
+
+      // ---- peel load per part
+      let load;
+      if (peelMode === 'tilt') {
+        const t = tiltLoads(R, S, pxMm, pyMm, W, loadMinPx, opts.tiltAxis);
+        load = t.load; peelLoad[L] = t.layerLoad;
+      } else {
+        const suction = grid.update(L, R, S);
+        const ls = idx.liftSpeed[L] > 0 ? idx.liftSpeed[L] : (h.liftSpeed || opts.liftRefSpeed);
+        const vf = ls / opts.liftRefSpeed;
+        load = new Float64Array(S.nc);
+        let tl = 0;
+        for (let c = 0; c < S.nc; c++) {
+          load[c] = suction[c] * vf + 5 * S.area[c] * pxArea;
+          tl += load[c];
+        }
+        peelLoad[L] = tl;
+      }
+
+      for (let c = 0; c < S.nc; c++) {
+        const bbox = { x0: S.bx0[c], y0: S.by0[c], x1: S.bx1[c], y1: S.by1[c] };
+        const aMm = S.area[c] * pxArea;
+        if (!anch[c]) {
+          if (S.area[c] >= islandMinPx) raw('island', L, bbox, { area: aMm, startsFree: ovSum[c] === 0 ? 1 : 0 });
+          continue;
+        }
+        if (L === 0) continue;
+        if (aMm >= opts.weakMinArea && strength[c] > 0 && load[c] > 0) {
+          const sf = strengthK * strength[c] * pxArea / load[c];
+          if (sf < minSafety[L]) minSafety[L] = sf;
+          if (sf < opts.minSafety) raw('weak', L, bbox, { area: aMm, minSupport: strength[c] * pxArea, load: load[c], minSf: sf });
+        }
+        const newMm = (S.area[c] - ovSum[c]) * pxArea;
+        if (newMm >= opts.overhangCheckMinArea) {
+          const d = overhangDistance(R, S.comp, c, bbox, P, pxMm, pyMm, opts.overhangMaxDist);
+          if (d.maxMm >= opts.overhangMaxDist && d.box) raw('overhang', L, d.box, { dist: d.maxMm, newArea: newMm });
+        }
+      }
+
+      // ---- sudden area increase
+      if (L > 0 && prevTot > 0) {
+        const inc = (tot - prevTot) * pxArea;
+        if (inc >= opts.jumpMinArea && tot >= prevTot * (1 + opts.jumpPct / 100)) {
+          let bb = null;
+          for (let c = 0; c < S.nc; c++) {
+            const b = { x0: S.bx0[c], y0: S.by0[c], x1: S.bx1[c], y1: S.by1[c] };
+            bb = bb ? unionBox(bb, b) : b;
+          }
+          raw('jump', L, bb, { from: prevTot * pxArea, to: tot * pxArea, inc });
+        }
+      }
+
+      // ---- hollows: suction cups and resin traps
+      let CB = null, holeCav = null;
+      if (R.n) {
+        CB = buildBackground(R, W, H);
+        const lab = CB.lab;
+        holeCav = new Int32Array(lab.nc).fill(-1);
+        let anyHole = false;
+        for (let k = 0; k < lab.nc; k++) if (!lab.outside[k]) { anyHole = true; break; }
+        const prevHasHoles = PB && pHoleCav && pHoleCav.some((v) => v >= 0);
+        if (anyHole || prevHasHoles) {
+          const ventNow = new Uint8Array(lab.nc);
+          const parents = new Map();
+          for (let k = 0; k < lab.nc; k++) {
+            if (lab.outside[k]) continue;
+            if (L > 0 && (!PB || lab.by0[k] < PB.B.minY || lab.by1[k] > PB.B.maxY)) ventNow[k] = 1;
+          }
+          if (PB) {
+            overlapPairs(CB.B, lab.comp, PB.B, PB.lab.comp, (h, p, ov) => {
+              const curOut = lab.outside[h], prevOut = PB.lab.outside[p];
+              if (!curOut) {
+                if (prevOut) ventNow[h] = 1;
+                else {
+                  let s = parents.get(h);
+                  if (!s) { s = new Set(); parents.set(h, s); }
+                  s.add(pHoleCav[p]);
+                }
+              } else if (!prevOut) cavVent(pHoleCav[p], L);
+            });
+            // previous hollows in rows that are now completely empty have opened up
+            for (let p = 0; p < PB.lab.nc; p++) {
+              if (PB.lab.outside[p] || pHoleCav[p] < 0) continue;
+              if (PB.lab.by0[p] < CB.B.minY || PB.lab.by1[p] > CB.B.maxY) cavVent(pHoleCav[p], L);
+            }
+          }
+          for (let k = 0; k < lab.nc; k++) {
+            if (lab.outside[k]) continue;
+            const ps = parents.get(k);
+            let c;
+            if (!ps || !ps.size) c = cavNew(L, !ventNow[k]);
+            else { let it = null; for (const v of ps) it = it === null ? cavFind(v) : cavUnion(it, v); c = it; }
+            if (ventNow[k]) cavVent(c, L);
+            holeCav[k] = cavFind(c);
+            cav.entries[holeCav[k]].push([L, lab.area[k], lab.bx0[k], lab.by0[k], lab.bx1[k], lab.by1[k]]);
+          }
+        }
+      } else if (PB && pHoleCav) {
+        for (let p = 0; p < pHoleCav.length; p++) if (pHoleCav[p] >= 0) cavVent(pHoleCav[p], L);
+      }
+
+      P = R; PS = S; pAnch = anch; pStr = strength; prevTot = tot;
+      PB = CB; pHoleCav = holeCav;
+      if (onProgress && (L % 10 === 0 || L === N - 1)) onProgress(L + 1, N);
+    }
+
+    // ---- classify hollows
+    const issues = [];
+    const lastLayer = N - 1;
+    for (let c = 0; c < cav.par.length; c++) {
+      if (cav.par[c] !== c) continue;
+      const E = cav.entries[c];
+      if (!E || !E.length) continue;
+      let s = Infinity, e = -1, vol = 0;
+      for (const en of E) { if (en[0] < s) s = en[0]; if (en[0] > e) e = en[0]; vol += en[1]; }
+      vol *= pxArea * lh;
+      const vent = cav.vent[c];
+      const trapped = vent === Infinity && e < lastLayer;
+      if (trapped && vol >= opts.trapMinVolume) {
+        issues.push(makeHollowIssue('trap', E, s, e, { volume: vol, maxArea: maxArea(E, e) * pxArea }));
+        continue;
+      }
+      if (cav.sealed[c]) {
+        const cupEnd = Math.min(vent - 1, e);
+        if (cupEnd >= s + 1 && (cupEnd - s + 1) * lh >= opts.cupMinDepth) {
+          const sub = E.filter((en) => en[0] <= cupEnd);
+          const ma = maxArea(sub, cupEnd) * pxArea;
+          if (ma >= opts.cupMinArea) issues.push(makeHollowIssue('cup', sub, s, cupEnd, { maxArea: ma, ventedAt: vent === Infinity ? null : vent }));
+        }
+      }
+    }
+    function maxArea(E, upto) {
+      const per = new Map();
+      for (const en of E) if (en[0] <= upto) per.set(en[0], (per.get(en[0]) || 0) + en[1]);
+      let m = 0; for (const v of per.values()) if (v > m) m = v;
+      return m;
+    }
+    function makeHollowIssue(type, E, s, e, m) {
+      let bb = null;
+      const layerBoxes = E.map((en) => {
+        const b = { x0: en[2], y0: en[3], x1: en[4], y1: en[5] };
+        bb = bb ? unionBox(bb, b) : b;
+        return [en[0], en[2], en[3], en[4], en[5]];
+      });
+      return { type, first: s, last: e, bbox: bb, layerBoxes, m };
+    }
+
+    for (const g of grouper.groups) {
+      delete g.curBox; delete g.prevBox;
+      issues.push(g);
+    }
+    if (mb.l0 >= 0 && opts.supportReach > 0) {
+      const strict = new Map();
+      for (const g of grouper.groups) if (g.type === 'weak') for (const lb of g.layerBoxes) {
+        let a = strict.get(lb[0]); if (!a) strict.set(lb[0], (a = [])); a.push([lb[1], lb[2], lb[3], lb[4]]);
+      }
+      for (const it of supportCoverage(buf, h, idx, mb, opts, strict)) issues.push(it);
+    }
+
+    // describe + rank
+    const fmt = (v, d) => (v >= 100 ? v.toFixed(0) : v.toFixed(d === undefined ? 1 : d));
+    const z = (l) => (idx.posZ[l] || l * lh).toFixed(2);
+    for (const g of issues) {
+      const span = g.last - g.first + 1;
+      const range = span > 1 ? `layers ${g.first}–${g.last} (Z ${z(g.first)}–${z(g.last)} mm)` : `layer ${g.first} (Z ${z(g.first)} mm)`;
+      switch (g.type) {
+        case 'island':
+          g.title = 'Unsupported island';
+          g.severity = 3;
+          g.text = `A separate piece of resin starts at layer ${g.first} with nothing beneath it and stays unconnected to the plate for ${span} layer${span > 1 ? 's' : ''} (up to ${fmt(g.m.area, 2)} mm²). It will cure onto the FEP or float in the vat. Add a support under it.`;
+          break;
+        case 'weak': {
+          g.title = 'Weak support';
+          g.severity = g.m.minSf < opts.minSafety * 0.4 ? 3 : 2;
+          const why = peelMode === 'tilt'
+            ? `the tilt peel pulls across up to ${fmt(g.m.load, 1)} mm of this part`
+            : `the lift suction on this part reaches a load index of ${fmt(g.m.load, 0)}`;
+          g.text = `Estimated safety factor ${g.m.minSf.toFixed(2)}× (below ${opts.minSafety}×), ${range}: ${why}, but at its narrowest it is held by only about ${fmt(g.m.minSupport, 2)} mm² of support. The tips may snap or the part may tear off. Add more or thicker supports.${opts.strengthFactor === 1 ? ' (Uncalibrated estimate.)' : ''}`;
+          break;
+        }
+        case 'overhang':
+          g.title = 'Unsupported overhang';
+          g.severity = g.m.dist > opts.overhangMaxDist * 2 ? 3 : 2;
+          g.text = `New resin is cured up to ${fmt(g.m.dist, 1)} mm away from anything in the layer below, ${range}. Large flat overhangs tend to sag, delaminate or stick to the FEP. Add supports under this edge or tilt the model.`;
+          break;
+        case 'jump':
+          g.title = 'Sudden area increase';
+          g.severity = g.m.inc > opts.jumpMinArea * 4 ? 2 : 1;
+          g.text = `Cured area jumps by ${fmt(g.m.inc, 0)} mm² in one layer (to ${fmt(g.m.to, 0)} mm²) at ${range}. A large flat face against the FEP gives a strong peel force. Tilting the model usually fixes this.`;
+          break;
+        case 'cup':
+          g.title = 'Suction cup';
+          g.severity = g.m.maxArea >= 50 ? 3 : 2;
+          g.text = `A hollow of up to ${fmt(g.m.maxArea)} mm² is closed on the build-plate side and open toward the FEP, ${range}. Each lift pulls a vacuum on it, which can tear the part or the supports. Add a vent hole near the closed end or reorient the model.${g.m.ventedAt ? ` It opens to the outside at layer ${g.m.ventedAt}.` : ''}`;
+          break;
+        case 'support': {
+          g.title = 'Add supports here';
+          g.severity = g.m.area >= 10 ? 3 : 2;
+          const pts = g.points.slice(0, 6).map((p) => `(${(p.x * pxMm).toFixed(1)}, ${(p.y * pyMm).toFixed(1)}, Z ${z(p.layer)})`).join(', ');
+          g.text = `About ${fmt(g.m.area)} mm² of the underside, ${range}, is more than ${opts.supportReach} mm from any support and too flat to hold itself up. Add ${g.m.count} support${g.m.count > 1 ? 's' : ''} at the green markers, lowest first. Screen X, Y in mm: ${pts}${g.points.length > 6 ? ', …' : ''}.`;
+          break;
+        }
+        case 'trap':
+          g.title = 'Resin trap';
+          g.severity = 3;
+          g.text = `A fully enclosed hollow of about ${fmt(g.m.volume, 0)} mm³, ${range}. Uncured resin will be sealed inside and can crack the part later. While it is being printed it also acts as a suction cup. Add drain holes near the plate-side end and the opposite end.`;
+          break;
+      }
+      g.bboxMm = { x0: g.bbox.x0 * pxMm, y0: g.bbox.y0 * pyMm, x1: g.bbox.x1 * pxMm, y1: (g.bbox.y1 + 1) * pyMm };
+    }
+    issues.sort((a, b) => b.severity - a.severity || a.first - b.first);
+    if (issues.length > opts.maxIssues) { issues.length = opts.maxIssues; truncated = true; }
+
+    const settings = checkSettings(h, idx, areaMm2, checksumBad);
+    const skip = Math.min(N - 1, (h.bottomLayerCount || 0) + (h.transitionLayerCount || 0));
+    let pk = skip; for (let i = skip + 1; i < N; i++) if (peelLoad[i] > peelLoad[pk]) pk = i;
+    if (N > 1 && peelLoad[pk] > 0) settings.push({ severity: 1, title: 'Highest peel load', text: `Layer ${pk} (Z ${(idx.posZ[pk] || 0).toFixed(2)} mm) has the strongest estimated peel pull above the bottom layers${peelMode === 'tilt' ? ` (peel line ${peelLoad[pk].toFixed(1)} mm wide)` : ''}. If prints fail, check this height first.` });
+    return {
+      header: h, opts,
+      index: { dataOff: idx.dataOff, dataLen: idx.dataLen, posZ: idx.posZ, exposure: idx.exposure },
+      areaMm2, issues, settings, truncated, peelMode, peelLoad, minSafety, modelBox: mb.l0 < 0 ? null : mb,
+      pixelMm: [pxMm, pyMm], seconds: (Date.now() - t0) / 1000,
+    };
+  }
+
+  // ---------------------------------------------------------------- print settings sanity checks
+  function checkSettings(h, idx, areaMm2, checksumBad) {
+    const out = [];
+    const add = (sev, title, text) => out.push({ severity: sev, title, text });
+    if (checksumBad) add(3, 'Damaged layer data', `${checksumBad} layer(s) failed the file's own checksum. The file may be corrupted; slice and export it again.`);
+    if (h.layerHeight > 0.1) add(2, 'Thick layers', `Layer height is ${h.layerHeight.toFixed(3)} mm. Above 0.1 mm most resins need much longer exposure and peel forces rise.`);
+    if (h.bottomLayerCount < 2) add(2, 'Very few bottom layers', `Only ${h.bottomLayerCount} bottom layer(s). Plate adhesion may be weak; 3–6 is typical.`);
+    else if (h.bottomLayerCount > 12) add(1, 'Many bottom layers', `${h.bottomLayerCount} bottom layers. This is usually more than needed and can cause elephant-foot on the base.`);
+    if (h.exposureTime > 0 && (h.exposureTime < 0.8 || h.exposureTime > 12)) add(1, 'Unusual exposure time', `Normal exposure is ${h.exposureTime.toFixed(2)} s. Check this against your resin's recommended settings.`);
+    if (h.exposureTime > 0 && h.bottomExposureTime > 0 && h.bottomExposureTime < h.exposureTime * 4) add(2, 'Short bottom exposure', `Bottom exposure (${h.bottomExposureTime.toFixed(1)} s) is under 4× the normal exposure (${h.exposureTime.toFixed(1)} s). Prints may not stick to the plate.`);
+    if (h.liftHeight > 0 && h.liftHeight < 3) add(2, 'Low lift height', `Lift height is ${h.liftHeight.toFixed(1)} mm. The FEP may not fully release before the next layer.`);
+    if (h.bottomLiftHeight > 0 && h.bottomLiftHeight < 3) add(2, 'Low bottom lift height', `Bottom lift height is ${h.bottomLiftHeight.toFixed(1)} mm.`);
+    if (h.liftSpeed > 300) add(2, 'Fast lift speed', `Lift speed is ${h.liftSpeed.toFixed(0)} mm/min. Fast lifts increase peel forces on large layers and thin supports.`);
+    let maxA = 0, maxL = 0;
+    for (let i = Math.min(h.bottomLayerCount, areaMm2.length - 1); i < areaMm2.length; i++) if (areaMm2[i] > maxA) { maxA = areaMm2[i]; maxL = i; }
+    const plate = h.displayWidth * h.displayHeight;
+    if (plate > 0 && maxA > plate * 0.3) add(2, 'Very large layer', `Layer ${maxL} cures ${maxA.toFixed(0)} mm² (${(maxA / plate * 100).toFixed(0)}% of the screen). Expect high peel forces; slow the lift for those layers.`);
+    if (areaMm2.length && areaMm2[0] > 0 && areaMm2[0] < 20 && maxA > 200) add(2, 'Small plate contact', `The first layer touches the plate with only ${areaMm2[0].toFixed(1)} mm² while later layers reach ${maxA.toFixed(0)} mm². The print may come off the plate.`);
+    if (areaMm2.length && areaMm2[0] === 0) add(3, 'Empty first layer', 'Layer 0 has nothing to cure, so nothing will stick to the plate.');
+    return out;
+  }
+
+  // ---------------------------------------------------------------- 3D preview
+  // Rebuild a coarse voxel volume from the layers (value = fraction of each voxel that is
+  // cured, 0–255), then extract a smooth surface with "surface nets".
+  function buildVolume(buf, h, idx, box, opts, onProgress) {
+    const bytes = new Uint8Array(buf);
+    const W = h.resolutionX, H = h.resolutionY;
+    const pxMm = h.displayWidth / W, pyMm = h.displayHeight / H, lh = h.layerHeight || 0.05;
+    const maxVox = (opts && opts.maxVoxels) || 24e6;
+    const thr = (opts && opts.threshold) || 128;
+    const bw = (box.x1 - box.x0) * pxMm, bd = (box.y1 - box.y0 + 1) * pyMm, bh = (box.l1 - box.l0 + 1) * lh;
+    const v = Math.max(pxMm, pyMm, lh, (opts && opts.voxelMm) || 0, Math.cbrt(bw * bd * bh / maxVox));
+    const sx = Math.max(1, Math.round(v / pxMm)), sy = Math.max(1, Math.round(v / pyMm)), lz = Math.max(1, Math.round(v / lh));
+    const nx = Math.ceil((box.x1 - box.x0) / sx) + 2, ny = Math.ceil((box.y1 - box.y0 + 1) / sy) + 2;
+    const nz = Math.ceil((box.l1 - box.l0 + 1) / lz) + 2;
+    const vol = new Uint8Array(nx * ny * nz);
+    const slab = new Float32Array(nx * ny);
+    const norm = 255 / (sx * sy * lz);
+    for (let k = 0; k < nz - 2; k++) {
+      slab.fill(0);
+      for (let L = box.l0 + k * lz; L < Math.min(box.l1 + 1, box.l0 + (k + 1) * lz); L++) {
+        const R = decodeRuns(bytes, idx.dataOff[L], idx.dataLen[L], W, H, thr);
+        for (let i = 0; i < R.n; i++) {
+          const cy = ((R.y[i] - box.y0) / sy | 0) + 1;
+          const a = R.x0[i] - box.x0, b = R.x1[i] - box.x0;
+          const c0 = (a / sx) | 0, c1 = ((b - 1) / sx) | 0;
+          const row = cy * nx + 1;
+          for (let cx = c0; cx <= c1; cx++) {
+            const s0 = cx * sx, s1 = s0 + sx;
+            slab[row + cx] += (b < s1 ? b : s1) - (a > s0 ? a : s0);
+          }
+        }
+        if (onProgress && L % 20 === 0) onProgress(L - box.l0, box.l1 - box.l0 + 1);
+      }
+      const base = (k + 1) * nx * ny;
+      for (let q = 0; q < nx * ny; q++) { const val = slab[q] * norm; vol[base + q] = val > 255 ? 255 : val; }
+    }
+    // voxel index → mm (voxel centres)
+    const map = {
+      ox: (box.x0 - sx * 0.5) * pxMm, dx: sx * pxMm,
+      oy: (box.y0 - sy * 0.5) * pyMm, dy: sy * pyMm,
+      oz: (box.l0 - lz * 0.5) * lh, dz: lz * lh,
+    };
+    return { vol, nx, ny, nz, map, sx, sy, lz, voxelMm: [sx * pxMm, sy * pyMm, lz * lh] };
+  }
+
+  // Undersides that are too far from any support. An underside cell is where material starts
+  // with empty space directly beneath it. It counts as supported when, within `reach`, some column
+  // has material running at least `depth` further down at that height – a support, or the part's
+  // own slope (depth = reach · tan(self-support angle)). Unsupported patches get suggested
+  // support points, placed lowest-first and `reach` apart.
+  function supportCoverage(buf, h, idx, box, opts, strictBoxes) {
+    const V = buildVolume(buf, h, idx, box, { voxelMm: opts.coverageCell, maxVoxels: 40e6, threshold: opts.threshold });
+    const { vol, nx, ny, nz, sx, sy, lz } = V;
+    const [vx, vy, vz] = V.voxelMm;
+    const sxy = nx * ny;
+    const SOLID = 64;                 // ≥ 25 % of the cube cured: counts as part of a surface
+    const PRESENT = 12;               // ≥ ~5 %: enough to be a thin support tip passing through
+    const binsFor = (deg) => Math.max(1, Math.round(opts.supportReach * Math.tan(Math.min(deg, 85) * Math.PI / 180) / vz));
+    const depthBins = binsFor(opts.selfSupportAngle);
+    // Weakly held parts must be carried by real supports, so their own slope counts only when steep.
+    const strictBins = binsFor(opts.weakSelfSupportAngle);
+    const strictDeep = strictBoxes && strictBoxes.size ? new Uint8Array(vol.length) : null;
+    const groundZ = 1 + Math.max(1, Math.ceil(0.3 / vz)); // the plate / first raft layers
+    // deep[z,y,x] = solid here and for depthBins cubes below
+    const deep = new Uint8Array(vol.length);
+    const starts = [];
+    for (let y = 1; y < ny - 1; y++) {
+      for (let x = 1; x < nx - 1; x++) {
+        let run = 0;
+        for (let z = 1; z < nz - 1; z++) {
+          const k = z * sxy + y * nx + x;
+          const v = vol[k];
+          if (v >= SOLID && vol[k - sxy] < SOLID && z > groundZ) starts.push(x, y, z);
+          if (v >= PRESENT) {
+            run++;
+            if (run > depthBins) deep[k] = 1;
+            if (strictDeep && run > strictBins) strictDeep[k] = 1;
+          } else run = 0;
+        }
+      }
+    }
+    const rX = Math.ceil(opts.supportReach / vx), rY = Math.ceil(opts.supportReach / vy);
+    const r2 = opts.supportReach * opts.supportReach;
+    const layerAt = (cz) => box.l0 + (cz - 1) * lz;
+    const margin = 1 / ((vx + vy) / 2) * Math.max(sx, sy); // ≈1 mm in pixels
+    const isStrict = (x, y, z) => {
+      if (!strictDeep) return false;
+      const px = box.x0 + (x - 1) * sx + sx / 2, py = box.y0 + (y - 1) * sy + sy / 2;
+      for (let L = layerAt(z); L < layerAt(z) + lz; L++) {
+        const list = strictBoxes.get(L); if (!list) continue;
+        for (const b of list) if (px >= b[0] - margin && px <= b[2] + margin && py >= b[1] - margin && py <= b[3] + margin) return true;
+      }
+      return false;
+    };
+    const unsup = [];
+    for (let q = 0; q < starts.length; q += 3) {
+      const x = starts[q], y = starts[q + 1], z = starts[q + 2];
+      const base = z * sxy;
+      const D = isStrict(x, y, z) ? strictDeep : deep;
+      let ok = false;
+      for (let dy = -rY; dy <= rY && !ok; dy++) {
+        const yy = y + dy; if (yy < 1 || yy >= ny - 1) continue;
+        for (let dx = -rX; dx <= rX; dx++) {
+          const xx = x + dx; if (xx < 1 || xx >= nx - 1) continue;
+          if ((dx * vx) ** 2 + (dy * vy) ** 2 > r2) continue;
+          if (D[base + yy * nx + xx]) { ok = true; break; }
+        }
+      }
+      if (!ok) unsup.push(x, y, z);
+    }
+    // cluster unsupported cells (neighbouring columns, heights within 2 cubes)
+    const n = unsup.length / 3;
+    const par = new Int32Array(n); for (let i = 0; i < n; i++) par[i] = i;
+    const find = (a) => { while (par[a] !== a) { par[a] = par[par[a]]; a = par[a]; } return a; };
+    const byCol = new Map();
+    for (let i = 0; i < n; i++) {
+      const key = unsup[i * 3 + 1] * nx + unsup[i * 3];
+      let a = byCol.get(key); if (!a) byCol.set(key, (a = [])); a.push(i);
+    }
+    for (let i = 0; i < n; i++) {
+      const x = unsup[i * 3], y = unsup[i * 3 + 1], z = unsup[i * 3 + 2];
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const a = byCol.get((y + dy) * nx + x + dx); if (!a) continue;
+        for (const j of a) if (j !== i && Math.abs(unsup[j * 3 + 2] - z) <= 2) { const ra = find(i), rb = find(j); if (ra !== rb) par[ra] = rb; }
+      }
+    }
+    const regions = new Map();
+    for (let i = 0; i < n; i++) { const r = find(i); let a = regions.get(r); if (!a) regions.set(r, (a = [])); a.push(i); }
+    const cellArea = vx * vy;
+    const pxX = (cx) => box.x0 + (cx - 1) * sx + sx / 2, pxY = (cy) => box.y0 + (cy - 1) * sy + sy / 2;
+    const layerOf = (cz) => Math.min(box.l1, box.l0 + (cz - 1) * lz);
+    const out = [];
+    for (const cells of regions.values()) {
+      const area = cells.length * cellArea;
+      if (area < opts.supportMinArea) continue;
+      cells.sort((a, b) => unsup[a * 3 + 2] - unsup[b * 3 + 2]);
+      const covered = new Uint8Array(cells.length);
+      const points = [];
+      for (let c = 0; c < cells.length; c++) {
+        if (covered[c]) continue;
+        const i = cells[c], x = unsup[i * 3], y = unsup[i * 3 + 1], z = unsup[i * 3 + 2];
+        points.push({ x: pxX(x), y: pxY(y), layer: layerOf(z) });
+        for (let d = c; d < cells.length; d++) {
+          if (covered[d]) continue;
+          const j = cells[d];
+          const ex = (unsup[j * 3] - x) * vx, ey = (unsup[j * 3 + 1] - y) * vy, ez = (unsup[j * 3 + 2] - z) * vz;
+          if (ex * ex + ey * ey <= r2 && Math.abs(ez) <= opts.supportReach) covered[d] = 1;
+        }
+      }
+      // per-layer boxes so both views can highlight the patch
+      const perBin = new Map();
+      let zmin = Infinity, zmax = -1;
+      for (const i of cells) {
+        const x = unsup[i * 3], y = unsup[i * 3 + 1], z = unsup[i * 3 + 2];
+        if (z < zmin) zmin = z; if (z > zmax) zmax = z;
+        let b = perBin.get(z);
+        if (!b) perBin.set(z, (b = { x0: Infinity, y0: Infinity, x1: -1, y1: -1 }));
+        const px0 = box.x0 + (x - 1) * sx, py0 = box.y0 + (y - 1) * sy;
+        b.x0 = Math.min(b.x0, px0); b.y0 = Math.min(b.y0, py0); b.x1 = Math.max(b.x1, px0 + sx); b.y1 = Math.max(b.y1, py0 + sy - 1);
+      }
+      const layerBoxes = [];
+      let bb = null;
+      for (const [z, b] of perBin) {
+        for (let L = layerOf(z); L < Math.min(box.l1 + 1, layerOf(z) + lz); L++) layerBoxes.push([L, b.x0, b.y0, b.x1, b.y1]);
+        bb = bb ? unionBox(bb, b) : { ...b };
+      }
+      layerBoxes.sort((a, b) => a[0] - b[0]);
+      out.push({ type: 'support', first: layerOf(zmin), last: Math.min(box.l1, layerOf(zmax) + lz - 1), bbox: bb, layerBoxes, points, m: { area, count: points.length } });
+    }
+    return out;
+  }
+
+  function surfaceNets(V, iso) {
+    const { vol, nx, ny, nz, map } = V;
+    let vcap = 1 << 16, icap = 1 << 17, vn = 0, inn = 0;
+    let pos = new Float32Array(vcap * 3), ind = new Uint32Array(icap);
+    const cw = nx - 1, ch = ny - 1;
+    let bufPrev = new Int32Array(cw * ch).fill(-1), bufCur = new Int32Array(cw * ch).fill(-1);
+    const sxy = nx * ny;
+    const cv = new Float32Array(8);
+    const EDGES = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+    const quad = (a, b, c, d, flip) => {
+      if (inn + 6 > icap) { icap *= 2; const n = new Uint32Array(icap); n.set(ind); ind = n; }
+      if (flip) { ind[inn++] = a; ind[inn++] = c; ind[inn++] = b; ind[inn++] = b; ind[inn++] = c; ind[inn++] = d; }
+      else { ind[inn++] = a; ind[inn++] = b; ind[inn++] = c; ind[inn++] = b; ind[inn++] = d; ind[inn++] = c; }
+    };
+    for (let z = 0; z < nz - 1; z++) {
+      const t = bufPrev; bufPrev = bufCur; bufCur = t; bufCur.fill(-1);
+      for (let y = 0; y < ny - 1; y++) {
+        for (let x = 0; x < nx - 1; x++) {
+          const b0 = z * sxy + y * nx + x;
+          cv[0] = vol[b0]; cv[1] = vol[b0 + 1]; cv[2] = vol[b0 + nx]; cv[3] = vol[b0 + nx + 1];
+          cv[4] = vol[b0 + sxy]; cv[5] = vol[b0 + sxy + 1]; cv[6] = vol[b0 + sxy + nx]; cv[7] = vol[b0 + sxy + nx + 1];
+          let mask = 0;
+          for (let i = 0; i < 8; i++) if (cv[i] > iso) mask |= 1 << i;
+          if (mask === 0 || mask === 255) continue;
+          let px = 0, py = 0, pz = 0, cnt = 0;
+          for (const [i, j] of EDGES) {
+            const a = (mask >> i) & 1, b = (mask >> j) & 1;
+            if (a === b) continue;
+            const tt = (iso - cv[i]) / (cv[j] - cv[i]);
+            px += (i & 1) + tt * ((j & 1) - (i & 1));
+            py += ((i >> 1) & 1) + tt * (((j >> 1) & 1) - ((i >> 1) & 1));
+            pz += ((i >> 2) & 1) + tt * (((j >> 2) & 1) - ((i >> 2) & 1));
+            cnt++;
+          }
+          if (vn >= vcap) { vcap *= 2; const n = new Float32Array(vcap * 3); n.set(pos); pos = n; }
+          pos[vn * 3] = map.ox + (x + px / cnt) * map.dx;
+          pos[vn * 3 + 1] = map.oy + (y + py / cnt) * map.dy;
+          pos[vn * 3 + 2] = map.oz + (z + pz / cnt) * map.dz;
+          const me = vn++;
+          bufCur[y * cw + x] = me;
+          const inside0 = mask & 1;
+          // edge along x from corner 0 → shared by cells (x,y,z), (x,y-1,z), (x,y,z-1), (x,y-1,z-1)
+          if (((mask >> 1) & 1) !== inside0 && y > 0 && z > 0) {
+            const a = bufCur[y * cw + x], b = bufCur[(y - 1) * cw + x], c = bufPrev[y * cw + x], d = bufPrev[(y - 1) * cw + x];
+            if (a >= 0 && b >= 0 && c >= 0 && d >= 0) quad(a, b, c, d, !inside0);
+          }
+          // edge along y → cells (x,y,z), (x-1,y,z), (x,y,z-1), (x-1,y,z-1)
+          if (((mask >> 2) & 1) !== inside0 && x > 0 && z > 0) {
+            const a = bufCur[y * cw + x], b = bufCur[y * cw + x - 1], c = bufPrev[y * cw + x], d = bufPrev[y * cw + x - 1];
+            if (a >= 0 && b >= 0 && c >= 0 && d >= 0) quad(a, b, c, d, inside0);
+          }
+          // edge along z → cells (x,y,z), (x-1,y,z), (x,y-1,z), (x-1,y-1,z)
+          if (((mask >> 4) & 1) !== inside0 && x > 0 && y > 0) {
+            const a = bufCur[y * cw + x], b = bufCur[y * cw + x - 1], c = bufCur[(y - 1) * cw + x], d = bufCur[(y - 1) * cw + x - 1];
+            if (a >= 0 && b >= 0 && c >= 0 && d >= 0) quad(a, b, c, d, !inside0);
+          }
+        }
+      }
+    }
+    return { positions: pos.slice(0, vn * 3), indices: ind.slice(0, inn) };
+  }
+
+  function buildMesh(buf, opts, box, onProgress) {
+    const h = parseHeader(buf);
+    const idx = indexLayers(buf, h);
+    const V = buildVolume(buf, h, idx, box, opts, onProgress);
+    const iso = (opts && opts.iso !== undefined) ? opts.iso : 80;
+    const m = surfaceNets(V, iso);
+    m.voxelMm = V.voxelMm;
+    return m;
+  }
+
+  const api = { buildVolume, surfaceNets, buildMesh, SuctionGrid, DEFAULT_OPTS, HEADER_READ_BYTES, parseHeader, decodePreview, indexLayers, decodeRuns, label, buildBackground, overlapPairs, analyze };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else root.ResinCore = api;
+})(typeof self !== 'undefined' ? self : this);

@@ -1,0 +1,1176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Resin Helper – print checker</title>
+<style>
+:root {
+  --bg: #0f1216; --panel: #161b22; --panel2: #1c232c; --line: #2a333f; --text: #e6ebf1; --muted: #8b97a6;
+  --accent: #6aa8ff;
+  --island: #ff4d5e; --weak: #ffc23d; --overhang: #ff8a3d; --cup: #b57bff; --trap: #2ed3c6; --jump: #6aa8ff; --support: #3ddc84;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+button, input, select { font: inherit; color: inherit; }
+button { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+button:hover { border-color: #3b4757; background: #222a35; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #08111f; font-weight: 600; }
+button:disabled { opacity: .45; cursor: default; }
+.app { display: grid; grid-template-rows: 48px 1fr; height: 100%; }
+header { display: flex; align-items: center; gap: 12px; padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+header .file { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+header .spacer { flex: 1; }
+.main { display: grid; grid-template-columns: 380px 1fr; min-height: 0; }
+aside { border-right: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+.summary { padding: 12px 14px; border-bottom: 1px solid var(--line); display: grid; grid-template-columns: 84px 1fr; gap: 12px; }
+.summary canvas { width: 84px; height: 84px; border-radius: 6px; background: #000; border: 1px solid var(--line); }
+.summary dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; font-size: 12.5px; }
+.summary dt { color: var(--muted); } .summary dd { margin: 0; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.chip { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 3px 10px; font-size: 12.5px; background: var(--panel2); border: 1px solid var(--line); cursor: pointer; user-select: none; }
+.chip.off { opacity: .4; }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; }
+.list { overflow: auto; flex: 1; min-height: 0; }
+.section-h { font-size: 11.5px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); padding: 10px 14px 4px; }
+.item { padding: 9px 14px; border-bottom: 1px solid #1f2630; cursor: pointer; }
+.item:hover { background: #1a212a; }
+.item.sel { background: #1d2733; box-shadow: inset 3px 0 0 var(--accent); }
+.item .t { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.item .t .lay { margin-left: auto; color: var(--muted); font-weight: 400; font-size: 12px; white-space: nowrap; }
+.item .d { color: #b7c1cd; font-size: 12.5px; margin-top: 3px; display: none; }
+.item.sel .d, .item.setting .d { display: block; }
+.sev { font-size: 10.5px; padding: 1px 6px; border-radius: 4px; font-weight: 600; }
+.sev3 { background: #4a1d24; color: #ff9aa5; } .sev2 { background: #4a3a15; color: #ffd27a; } .sev1 { background: #1d2c44; color: #9cc2ff; }
+.empty-list { padding: 16px 14px; color: var(--muted); }
+.viewer { display: grid; grid-template-rows: auto 1fr 130px; min-width: 0; min-height: 0; }
+.toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
+.toolbar input[type=range] { flex: 1; min-width: 80px; accent-color: var(--accent); }
+.toolbar .num { width: 70px; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+.toolbar label { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.toolbar .info { color: var(--muted); font-size: 12.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.stage { position: relative; min-height: 0; overflow: hidden; background: #0a0d10; cursor: grab; }
+.stage.drag { cursor: grabbing; }
+.stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.stage.v3 #view, .stage.v3 .coords { display: none; }
+.stage:not(.v3) #view3 { display: none; }
+.stage.v3 { cursor: default; }
+.only3d { display: none !important; }
+.is3d .only3d { display: inline-flex !important; }
+button.on { background: #24436e; border-color: var(--accent); }
+.hint3d { position: absolute; right: 10px; top: 10px; font-size: 12px; color: var(--muted); background: rgba(15,18,22,.85); padding: 4px 9px; border-radius: 6px; pointer-events: none; }
+.stage:not(.v3) .hint3d, .stage:not(.v3) .lay3d { display: none; }
+.hint3d { right: 122px; }
+.lay3d { position: absolute; right: 10px; top: 10px; bottom: 62px; width: 102px; display: flex; flex-direction: column; align-items: center; gap: 6px;
+  background: rgba(15,18,22,.88); border: 1px solid var(--line); border-radius: 10px; padding: 8px 6px; }
+.lay3d .lab { font-size: 12px; text-align: center; line-height: 1.3; }
+.lay3d .lab b { font-size: 15px; display: block; }
+.lay3d .lab span { color: var(--muted); }
+.lay3d button { width: 100%; padding: 3px 0; }
+.lay3d input[type=range] { writing-mode: vertical-lr; direction: rtl; flex: 1; min-height: 60px; width: 26px; margin: 0; accent-color: var(--accent); cursor: ns-resize; }
+.lay3d label { font-size: 11.5px; color: #c4ccd6; display: flex; gap: 5px; align-items: flex-start; cursor: pointer; line-height: 1.25; }
+.lay3d label input { margin: 1px 0 0; }
+.legend { position: absolute; left: 10px; bottom: 10px; background: rgba(15,18,22,.85); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12px; display: flex; gap: 12px; flex-wrap: wrap; max-width: calc(100% - 20px); pointer-events: none; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; color: #c4ccd6; }
+.legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.coords { position: absolute; right: 10px; bottom: 10px; font-size: 12px; color: var(--muted); background: rgba(15,18,22,.85); padding: 3px 8px; border-radius: 6px; pointer-events: none; }
+.chart { border-top: 1px solid var(--line); background: var(--panel); position: relative; }
+.chart canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+.drop { position: fixed; inset: 48px 0 0 0; display: flex; align-items: center; justify-content: center; background: var(--bg); z-index: 5; }
+.drop.hidden { display: none; }
+.drop .box { border: 2px dashed #34404f; border-radius: 16px; padding: 40px 48px; max-width: 640px; text-align: center; }
+.drop.over .box { border-color: var(--accent); background: #121a24; }
+.drop h2 { margin: 0 0 8px; font-size: 22px; }
+.drop p { color: var(--muted); margin: 8px 0; }
+.drop ul { text-align: left; color: #b7c1cd; margin: 16px auto; max-width: 470px; padding-left: 20px; }
+.drop li { margin: 3px 0; }
+.busy { position: fixed; inset: 48px 0 0 0; background: rgba(10,13,16,.88); display: flex; align-items: center; justify-content: center; z-index: 6; }
+.busy.hidden { display: none; }
+.busy .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 22px 26px; width: 380px; }
+.bar { height: 8px; background: var(--panel2); border-radius: 4px; overflow: hidden; margin-top: 12px; }
+.bar div { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+.err { color: #ff9aa5; margin-top: 10px; }
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 0; width: 520px; }
+dialog::backdrop { background: rgba(0,0,0,.6); }
+dialog .hd { padding: 14px 18px; border-bottom: 1px solid var(--line); font-weight: 650; }
+dialog .bd { padding: 8px 18px; max-height: 60vh; overflow: auto; }
+dialog .row { display: grid; grid-template-columns: 1fr 110px; gap: 10px; align-items: center; padding: 7px 0; border-bottom: 1px solid #1f2630; }
+dialog .row small { display: block; color: var(--muted); }
+dialog input { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; width: 100%; }
+dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-end; border-top: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>Resin Helper</h1>
+    <span class="file" id="fileName">No file loaded</span>
+    <span class="spacer"></span>
+    <button id="btnSettings" disabled>Thresholds</button>
+    <button id="btnExport" disabled>Download report</button>
+    <button class="primary" id="btnOpen">Open .goo file</button>
+    <input type="file" id="fileInput" accept=".goo" hidden>
+  </header>
+  <div class="main">
+    <aside>
+      <div class="summary" id="summary" hidden>
+        <canvas id="thumb" width="290" height="290"></canvas>
+        <dl id="summaryDl"></dl>
+      </div>
+      <div class="chips" id="chips" hidden></div>
+      <div class="list" id="list"><div class="empty-list">Open a sliced .goo file to start.</div></div>
+    </aside>
+    <section class="viewer">
+      <div class="toolbar">
+        <button id="prevIssue" title="Previous issue ( [ )">◀ Issue</button>
+        <button id="nextIssue" title="Next issue ( ] )">Issue ▶</button>
+        <button id="prevLayer" title="Previous layer (←, Shift = 10)">−</button>
+        <input type="range" id="slider" min="0" max="0" value="0">
+        <button id="nextLayer" title="Next layer (→, Shift = 10)">+</button>
+        <input class="num" id="layerNum" type="number" min="0" value="0">
+        <span class="info" id="layerInfo"></span>
+        <label><input type="checkbox" id="ghost" checked> Layer below</label>
+        <label><input type="checkbox" id="flipX"> Flip X</label>
+        <label><input type="checkbox" id="flipY"> Flip Y</label>
+        <button id="fit">Fit</button>
+        <button id="btn3d" title="Switch between layer view and 3D view">3D</button>
+      </div>
+      <div class="stage" id="stage">
+        <canvas id="view"></canvas>
+        <canvas id="view3"></canvas>
+        <div class="hint3d">Drag: rotate · Right-drag: pan · Wheel: zoom · Drag the blue outline: move layer · Double-click: go to that layer</div>
+        <div class="lay3d">
+          <div class="lab"><b id="l3num">0</b><span id="l3z">Z 0.00 mm</span></div>
+          <button id="l3up" title="Layer up (→ / ↑, Shift = 10)">▲</button>
+          <input type="range" id="slider3" min="0" max="0" value="0" title="Drag to move the layer">
+          <button id="l3dn" title="Layer down (← / ↓, Shift = 10)">▼</button>
+          <label title="Hide everything above the selected layer and show that layer's exact pixels on the cut"><input type="checkbox" id="cut3d"> Show only up to this layer</label>
+        </div>
+        <div class="legend">
+          <span><i style="background:#9aa6b6"></i>Rests on layer below</span>
+          <span><i style="background:#4f86d6"></i>New this layer</span>
+          <span><i style="background:#2d3746"></i>Layer below</span>
+          <span><i style="background:var(--island)"></i>Island</span>
+          <span><i style="background:var(--overhang)"></i>Overhang</span>
+          <span><i style="background:var(--weak)"></i>Weak support</span>
+          <span><i style="background:var(--support)"></i>Add supports</span>
+          <span><i style="background:var(--cup)"></i>Suction cup</span>
+          <span><i style="background:var(--trap)"></i>Resin trap</span>
+        </div>
+        <div class="coords" id="coords"></div>
+      </div>
+      <div class="chart"><canvas id="chart"></canvas></div>
+    </section>
+  </div>
+</div>
+
+<div class="drop" id="drop">
+  <div class="box">
+    <h2>Check a resin print before you run it</h2>
+    <p>Drop an Elegoo <b>.goo</b> file here (export it from Lychee or Chitubox), or use <b>Open .goo file</b>.</p>
+    <ul>
+      <li><b>Islands</b>: resin with nothing under it</li>
+      <li><b>Weak supports</b>: big layers held up by a few thin tips</li>
+      <li><b>Overhangs</b>: new resin cured far from the layer below</li>
+      <li><b>Suction cups and resin traps</b>: hollows that pull a vacuum or trap resin</li>
+      <li><b>Sudden area jumps</b> and risky print settings</li>
+    </ul>
+    <p>Everything runs in this browser. Your file is never uploaded.</p>
+    <p style="font-size:12.5px">Have a .ctb file? Open it in the free UVtools and use <i>File › Convert to › .goo</i>.</p>
+  </div>
+</div>
+
+<div class="busy hidden" id="busy">
+  <div class="card">
+    <div id="busyText">Analysing…</div>
+    <div class="bar"><div id="busyBar"></div></div>
+    <div class="err" id="busyErr"></div>
+  </div>
+</div>
+
+<dialog id="dlg">
+  <div class="hd">Detection thresholds</div>
+  <div class="bd" id="dlgBody"></div>
+  <div class="ft"><button id="dlgReset">Defaults</button><span style="flex:1"></span><button id="dlgCancel">Cancel</button><button class="primary" id="dlgApply">Re-analyse</button></div>
+</dialog>
+
+<script>/*THREE*/</script>
+<script>/*ORBIT*/</script>
+<script id="core-src">
+/*CORE*/
+</script>
+<script>
+'use strict';
+const C = window.ResinCore;
+const $ = (id) => document.getElementById(id);
+const TYPES = {
+  island:   { label: 'Islands',        color: '#ff4d5e' },
+  trap:     { label: 'Resin traps',    color: '#2ed3c6' },
+  cup:      { label: 'Suction cups',   color: '#b57bff' },
+  weak:     { label: 'Weak supports',  color: '#ffc23d' },
+  support:  { label: 'Add supports',   color: '#3ddc84' },
+  overhang: { label: 'Overhangs',      color: '#ff8a3d' },
+  jump:     { label: 'Area jumps',     color: '#6aa8ff' },
+};
+const OPT_INFO = [
+  ['threshold', 'Cured pixel threshold', 'Grey level (0–255) at or above which an anti-aliased pixel counts as cured.', 1],
+  ['islandMinArea', 'Smallest island (mm²)', 'Ignore unsupported specks smaller than this.', 0.01],
+  ['overhangMaxDist', 'Overhang distance (mm)', 'Flag new resin cured further than this from the layer below.', 0.1],
+  ['overhangCheckMinArea', 'Overhang minimum new area (mm²)', 'Only measure overhang distance when a part grows by at least this much in one layer.', 0.1],
+  ['peelMode', 'Peel model', 'Tilt release (Saturn 4 Ultra, Mars 5 Ultra…) or straight lift. Auto picks tilt when the printer name contains “Ultra”.', ['auto', 'tilt', 'lift']],
+  ['tiltAxis', 'Tilt peel direction', 'Which way the peel line sweeps across the screen. “Worst” uses the wider of the two, which is the safe choice if you are not sure.', ['worst', 'x', 'y']],
+  ['minSafety', 'Minimum safety factor', 'Flag parts whose estimated support strength ÷ peel pull is below this.', 0.1],
+  ['strengthFactor', 'Support strength calibration', '1 = uncalibrated default. Raise it if supports flagged as weak print fine; lower it if supports snap that were not flagged.', 0.05],
+  ['weakMinArea', 'Weak support minimum part area (mm²)', 'Only judge parts at least this big.', 1],
+  ['supportReach', 'Support reach (mm)', 'Undersides further than this from any support get “Add supports” suggestions; suggested points are spaced this far apart. 0 turns the check off.', 0.25],
+  ['selfSupportAngle', 'Self-supporting slope (°)', 'Undersides steeper than this (from horizontal) hold themselves up.', 1],
+  ['weakSelfSupportAngle', 'Self-supporting slope on weak parts (°)', 'Stricter angle used on parts flagged as weakly supported, so suggestions cover them properly.', 1],
+  ['supportMinArea', 'Smallest unsupported patch (mm²)', 'Ignore smaller patches.', 0.1],
+  ['cupMinArea', 'Suction cup minimum area (mm²)', 'Smallest hollow cross-section reported as a suction cup.', 0.5],
+  ['cupMinDepth', 'Suction cup minimum depth (mm)', 'Ignore shallower hollows, such as the openings in a lattice raft.', 0.1],
+  ['trapMinVolume', 'Resin trap minimum volume (mm³)', 'Smallest enclosed hollow reported as a resin trap.', 0.5],
+  ['jumpMinArea', 'Area jump minimum (mm²)', 'Minimum increase in cured area from one layer to the next.', 10],
+  ['jumpPct', 'Area jump minimum (%)', 'And the layer must grow by at least this percentage.', 5],
+];
+
+const S = {
+  file: null, res: null, opts: Object.assign({}, C.DEFAULT_OPTS), layer: 0,
+  view: { s: 1, ox: 0, oy: 0 }, flipX: false, flipY: false, ghost: true,
+  sel: -1, filters: new Set(Object.keys(TYPES)), byLayer: new Map(), cache: null, token: 0,
+};
+
+// ---------------------------------------------------------------- file loading
+$('btnOpen').onclick = () => $('fileInput').click();
+$('fileInput').onchange = (e) => { if (e.target.files[0]) loadFile(e.target.files[0]); e.target.value = ''; };
+['dragenter', 'dragover'].forEach((ev) => document.addEventListener(ev, (e) => { e.preventDefault(); $('drop').classList.add('over'); if (S.res) $('drop').classList.remove('hidden'); }));
+document.addEventListener('dragleave', (e) => { if (e.relatedTarget === null) { $('drop').classList.remove('over'); if (S.res) $('drop').classList.add('hidden'); } });
+document.addEventListener('drop', (e) => {
+  e.preventDefault(); $('drop').classList.remove('over');
+  const f = e.dataTransfer.files[0];
+  if (f) loadFile(f); else if (S.res) $('drop').classList.add('hidden');
+});
+
+async function loadFile(file) {
+  S.file = file;
+  $('fileName').textContent = file.name;
+  $('drop').classList.add('hidden');
+  showBusy('Reading ' + file.name + '…', 0);
+  try {
+    const head = await file.slice(0, C.HEADER_READ_BYTES).arrayBuffer();
+    const h = C.parseHeader(head);
+    drawThumb(head, h);
+    await runAnalysis();
+  } catch (err) { showError(err); }
+}
+
+function showBusy(text, frac) {
+  $('busy').classList.remove('hidden'); $('busyText').textContent = text; $('busyErr').textContent = '';
+  $('busyBar').style.width = (frac * 100).toFixed(1) + '%';
+}
+function hideBusy() { $('busy').classList.add('hidden'); }
+function showError(err) {
+  $('busy').classList.remove('hidden');
+  $('busyText').textContent = 'Could not read this file.';
+  $('busyErr').innerHTML = escapeHtml(err.message || String(err)) + '<br><br><button onclick="document.getElementById(\'busy\').classList.add(\'hidden\');document.getElementById(\'drop\').classList.remove(\'hidden\')">OK</button>';
+}
+function escapeHtml(s) { return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+function makeWorker() {
+  try {
+    const src = $('core-src').textContent + `
+self.onmessage = async (e) => {
+  try {
+    const buf = await e.data.file.arrayBuffer();
+    const prog = (d, t) => self.postMessage({ type: 'progress', d, t });
+    if (e.data.type === 'mesh') {
+      const m = self.ResinCore.buildMesh(buf, e.data.opts, e.data.box, prog);
+      self.postMessage({ type: 'done', res: m }, [m.positions.buffer, m.indices.buffer]);
+    } else {
+      self.postMessage({ type: 'done', res: self.ResinCore.analyze(buf, e.data.opts, prog) });
+    }
+  } catch (err) { self.postMessage({ type: 'error', message: err.message || String(err) }); }
+};`;
+    return new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+  } catch (e) { return null; }
+}
+
+function runAnalysis() {
+  return new Promise((resolve, reject) => {
+    showBusy('Analysing layers…', 0);
+    const done = (res) => { hideBusy(); onResult(res); resolve(); };
+    const worker = makeWorker();
+    if (!worker) return fallback();
+    let started = false;
+    worker.onmessage = (e) => {
+      started = true;
+      const m = e.data;
+      if (m.type === 'progress') { $('busyText').textContent = `Analysing layer ${m.d} of ${m.t}…`; $('busyBar').style.width = (m.d / m.t * 100) + '%'; }
+      else if (m.type === 'done') { worker.terminate(); done(m.res); }
+      else { worker.terminate(); showError(new Error(m.message)); reject(); }
+    };
+    worker.onerror = () => { worker.terminate(); if (!started) fallback(); };
+    worker.postMessage({ file: S.file, opts: S.opts });
+
+    // Some browsers block workers on local files; analyse on this page instead.
+    async function fallback() {
+      try {
+        $('busyText').textContent = 'Analysing (this window may pause briefly)…';
+        await new Promise((r) => setTimeout(r, 30));
+        const buf = await S.file.arrayBuffer();
+        done(C.analyze(buf, S.opts, null));
+      } catch (err) { showError(err); reject(err); }
+    }
+  });
+}
+
+// ---------------------------------------------------------------- results
+function onResult(res) {
+  S.res = res; S.sel = -1; S.cache = null;
+  const h = res.header;
+  S.byLayer = new Map();
+  res.issues.forEach((iss, k) => {
+    for (const lb of iss.layerBoxes) {
+      let a = S.byLayer.get(lb[0]);
+      if (!a) S.byLayer.set(lb[0], (a = []));
+      a.push({ k, box: { x0: lb[1], y0: lb[2], x1: lb[3], y1: lb[4] } });
+    }
+  });
+  $('summary').hidden = false; $('chips').hidden = false;
+  $('btnSettings').disabled = false; $('btnExport').disabled = false;
+  const dl = [
+    ['Printer', h.machineName || '—'],
+    ['Slicer', `${h.softwareName} ${h.softwareVersion}`.trim() || '—'],
+    ['Screen', `${h.resolutionX}×${h.resolutionY} px, ${(res.pixelMm[0] * 1000).toFixed(0)} µm`],
+    ['Layers', `${h.layerCount} × ${h.layerHeight.toFixed(3)} mm (${(h.layerCount * h.layerHeight).toFixed(1)} mm)`],
+    ['Exposure', `${h.exposureTime.toFixed(1)} s, bottom ${h.bottomExposureTime.toFixed(1)} s × ${h.bottomLayerCount}`],
+    ['Lift', h.liftHeight > 0
+      ? `${h.liftHeight.toFixed(1)} mm @ ${h.liftSpeed.toFixed(0)} mm/min`
+      : `bottom ${h.bottomLiftHeight.toFixed(1)} mm @ ${h.bottomLiftSpeed.toFixed(0)} mm/min, then tilt only`],
+    ['Peel model', (res.peelMode === 'tilt' ? 'Tilt release' : 'Straight lift') + (S.opts.peelMode === 'auto' ? ' (auto)' : '') + (S.opts.strengthFactor === 1 ? ', uncalibrated' : `, strength ×${S.opts.strengthFactor}`)],
+    ['Checked in', `${res.seconds.toFixed(1)} s`],
+  ];
+  $('summaryDl').innerHTML = dl.map(([a, b]) => `<dt>${a}</dt><dd>${escapeHtml(String(b))}</dd>`).join('');
+  $('slider').max = h.layerCount - 1; $('layerNum').max = h.layerCount - 1; $('slider3').max = h.layerCount - 1;
+  // the slicer mirrors the image for the screen; flip it back so it matches the slicer view
+  S.flipX = !!h.mirrorX; S.flipY = !!h.mirrorY;
+  $('flipX').checked = S.flipX; $('flipY').checked = S.flipY;
+  applyFlip3D();
+  renderChips(); renderList();
+  fitView();
+  if (V3.mesh && V3.meshFile === S.file && V3.meshThr === S.opts.threshold) colorMesh();
+  else { dropMesh(); if (V3.on) buildMesh3D(); }
+  const first = res.issues.findIndex((i) => S.filters.has(i.type));
+  if (first >= 0) selectIssue(first); else setLayer(0);
+}
+
+function drawThumb(buf, h) {
+  try {
+    const p = C.decodePreview(buf, h, true);
+    const ctx = $('thumb').getContext('2d');
+    ctx.putImageData(new ImageData(p.data, p.width, p.height), 0, 0);
+  } catch (e) { /* preview optional */ }
+}
+
+function renderChips() {
+  const counts = {};
+  for (const i of S.res.issues) counts[i.type] = (counts[i.type] || 0) + 1;
+  $('chips').innerHTML = Object.entries(TYPES).map(([t, v]) =>
+    `<span class="chip ${S.filters.has(t) ? '' : 'off'}" data-t="${t}"><span class="dot" style="background:${v.color}"></span>${v.label} <b>${counts[t] || 0}</b></span>`).join('');
+  $('chips').querySelectorAll('.chip').forEach((el) => el.onclick = () => {
+    const t = el.dataset.t;
+    if (S.filters.has(t)) S.filters.delete(t); else S.filters.add(t);
+    renderChips(); renderList(); draw(); colorMesh();
+  });
+}
+
+function sevTag(s) { return `<span class="sev sev${s}">${s === 3 ? 'High' : s === 2 ? 'Medium' : 'Low'}</span>`; }
+
+function renderList() {
+  const r = S.res;
+  let html = '';
+  const vis = r.issues.map((i, k) => [i, k]).filter(([i]) => S.filters.has(i.type));
+  html += `<div class="section-h">Print problems (${vis.length}${r.truncated ? ', list capped' : ''})</div>`;
+  if (!vis.length) html += `<div class="empty-list">${r.issues.length ? 'All problem types are filtered out.' : 'No support or geometry problems found with the current thresholds.'}</div>`;
+  for (const [i, k] of vis) {
+    const lay = i.first === i.last ? `L${i.first}` : `L${i.first}–${i.last}`;
+    html += `<div class="item ${k === S.sel ? 'sel' : ''}" data-k="${k}">
+      <div class="t"><span class="dot" style="background:${TYPES[i.type].color}"></span>${i.title} ${sevTag(i.severity)}<span class="lay">${lay}</span></div>
+      <div class="d">${escapeHtml(i.text)}</div></div>`;
+  }
+  if (r.settings.length) {
+    html += `<div class="section-h">Print settings (${r.settings.length})</div>`;
+    for (const s of r.settings) html += `<div class="item setting"><div class="t">${escapeHtml(s.title)} ${sevTag(s.severity)}</div><div class="d">${escapeHtml(s.text)}</div></div>`;
+  }
+  $('list').innerHTML = html;
+  $('list').querySelectorAll('.item[data-k]').forEach((el) => el.onclick = () => selectIssue(+el.dataset.k));
+}
+
+function selectIssue(k) {
+  S.sel = k;
+  const i = S.res.issues[k];
+  $('list').querySelectorAll('.item[data-k]').forEach((el) => el.classList.toggle('sel', +el.dataset.k === k));
+  const el = $('list').querySelector(`.item[data-k="${k}"]`);
+  if (el) el.scrollIntoView({ block: 'nearest' });
+  zoomTo(i.bbox);
+  setLayer(i.first);
+  if (V3.on) focus3D(i);
+}
+
+function stepIssue(dir) {
+  const vis = S.res.issues.map((i, k) => k).filter((k) => S.filters.has(S.res.issues[k].type));
+  if (!vis.length) return;
+  let p = vis.indexOf(S.sel);
+  p = p < 0 ? (dir > 0 ? 0 : vis.length - 1) : (p + dir + vis.length) % vis.length;
+  selectIssue(vis[p]);
+}
+
+// ---------------------------------------------------------------- layer navigation
+$('slider').oninput = (e) => setLayer(+e.target.value);
+$('layerNum').onchange = (e) => setLayer(+e.target.value);
+$('prevLayer').onclick = () => setLayer(S.layer - 1);
+$('nextLayer').onclick = () => setLayer(S.layer + 1);
+$('prevIssue').onclick = () => S.res && stepIssue(-1);
+$('nextIssue').onclick = () => S.res && stepIssue(1);
+$('ghost').onchange = (e) => { S.ghost = e.target.checked; draw(); };
+$('flipX').onchange = (e) => { S.flipX = e.target.checked; draw(); applyFlip3D(); };
+$('flipY').onchange = (e) => { S.flipY = e.target.checked; draw(); applyFlip3D(); };
+$('fit').onclick = () => { if (V3.on) frame3D(); else { fitView(); draw(); } };
+$('btn3d').onclick = () => set3D(!V3.on);
+$('cut3d').onchange = () => { update3DLayer(); updateCap(); };
+$('slider3').oninput = (e) => setLayer(+e.target.value);
+$('l3up').onclick = (e) => setLayer(S.layer + (e.shiftKey ? 10 : 1));
+$('l3dn').onclick = (e) => setLayer(S.layer - (e.shiftKey ? 10 : 1));
+document.addEventListener('keydown', (e) => {
+  if (!S.res || e.target.tagName === 'INPUT' || $('dlg').open) return;
+  const step = e.shiftKey ? 10 : 1;
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { setLayer(S.layer - step); e.preventDefault(); }
+  else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { setLayer(S.layer + step); e.preventDefault(); }
+  else if (e.key === ']') stepIssue(1);
+  else if (e.key === '[') stepIssue(-1);
+});
+
+function setLayer(L) {
+  if (!S.res) return;
+  L = Math.max(0, Math.min(S.res.header.layerCount - 1, L | 0));
+  S.layer = L;
+  $('slider').value = L; $('layerNum').value = L; $('slider3').value = L;
+  $('l3num').textContent = 'Layer ' + L; $('l3z').textContent = `Z ${S.res.index.posZ[L].toFixed(2)} mm`;
+  const z = S.res.index.posZ[L];
+  const sf = S.res.minSafety[L];
+  $('layerInfo').textContent = `Z ${z.toFixed(2)} mm · ${S.res.areaMm2[L].toFixed(1)} mm²` + (isFinite(sf) ? ` · safety ${sf.toFixed(2)}×` : '');
+  $('layerInfo').style.color = isFinite(sf) && sf < S.opts.minSafety ? '#ffd27a' : '';
+  loadLayer(L);
+  drawChart();
+  update3DLayer();
+}
+
+async function loadLayer(L) {
+  const tok = ++S.token;
+  const r = S.res, h = r.header, idx = r.index;
+  const read = async (l) => {
+    if (l < 0) return null;
+    const off = idx.dataOff[l], len = idx.dataLen[l];
+    const buf = await S.file.slice(off, off + len).arrayBuffer();
+    return C.decodeRuns(new Uint8Array(buf), 0, len, h.resolutionX, h.resolutionY, S.opts.threshold);
+  };
+  const [cur, prev] = await Promise.all([read(L), read(L - 1)]);
+  if (tok !== S.token) return;
+  const lab = C.label(cur, true);
+  const bg = cur.n ? C.buildBackground(cur, h.resolutionX, h.resolutionY) : null;
+  // split current runs into "rests on layer below" and "new"
+  const sup = [], neu = [];
+  for (let y = cur.minY; y <= cur.maxY && cur.n; y++) {
+    const hasP = prev && prev.n && y >= prev.minY && y <= prev.maxY;
+    let j = hasP ? prev.rowPtr[y] : 0; const je = hasP ? prev.rowPtr[y + 1] : 0;
+    for (let i = cur.rowPtr[y]; i < cur.rowPtr[y + 1]; i++) {
+      const a = cur.x0[i], e = cur.x1[i], c = lab.comp[i];
+      while (j < je && prev.x1[j] <= a) j++;
+      let k = j, p = a;
+      while (k < je && prev.x0[k] < e) {
+        const s = Math.max(prev.x0[k], a), t = Math.min(prev.x1[k], e);
+        if (s > p) neu.push(y, p, s, c);
+        if (t > s) sup.push(y, s, t, c);
+        p = Math.max(p, t);
+        if (prev.x1[k] <= e) k++; else break;
+      }
+      if (p < e) neu.push(y, p, e, c);
+    }
+  }
+  S.cache = { L, cur, prev, lab, bg, sup, neu };
+  draw();
+  updateCap();
+}
+
+// ---------------------------------------------------------------- view transform
+function stageSize() {
+  const r = $('stage').getBoundingClientRect();
+  return { w: r.width, h: r.height, dpr: window.devicePixelRatio || 1 };
+}
+function fitView() {
+  if (!S.res) return;
+  const { w, h } = stageSize(), H = S.res.header;
+  const s = Math.min(w / H.resolutionX, h / H.resolutionY) * 0.95;
+  S.view = { s, ox: (w - H.resolutionX * s) / 2, oy: (h - H.resolutionY * s) / 2 };
+}
+function zoomTo(b) {
+  const { w, h } = stageSize(), H = S.res.header;
+  const bw = Math.max(b.x1 - b.x0, 20), bh = Math.max(b.y1 - b.y0, 20);
+  let s = Math.min(w / (bw * 2.2), h / (bh * 2.2));
+  const fit = Math.min(w / H.resolutionX, h / H.resolutionY) * 0.95;
+  s = Math.max(fit, Math.min(s, 8));
+  const c = toView((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, { s, ox: 0, oy: 0 });
+  S.view = { s, ox: w / 2 - c.x, oy: h / 2 - c.y };
+}
+// image px → screen (CSS px), honouring flips
+function toView(x, y, v) {
+  v = v || S.view; const H = S.res.header;
+  const fx = S.flipX ? H.resolutionX - x : x, fy = S.flipY ? H.resolutionY - y : y;
+  return { x: fx * v.s + v.ox, y: fy * v.s + v.oy };
+}
+function fromView(sx, sy) {
+  const v = S.view, H = S.res.header;
+  let x = (sx - v.ox) / v.s, y = (sy - v.oy) / v.s;
+  if (S.flipX) x = H.resolutionX - x; if (S.flipY) y = H.resolutionY - y;
+  return { x, y };
+}
+
+const stage = $('stage');
+stage.addEventListener('wheel', (e) => {
+  if (!S.res || V3.on) return; // the 3D view has its own controls
+  e.preventDefault();
+  const r = stage.getBoundingClientRect();
+  const mx = e.clientX - r.left, my = e.clientY - r.top;
+  const f = Math.exp(-e.deltaY * 0.0015);
+  const s = Math.max(0.01, Math.min(40, S.view.s * f));
+  const k = s / S.view.s;
+  S.view = { s, ox: mx - (mx - S.view.ox) * k, oy: my - (my - S.view.oy) * k };
+  draw();
+}, { passive: false });
+let dragging = null;
+stage.addEventListener('pointerdown', (e) => {
+  // In 3D the orbit controls own the mouse; capturing it here would hide the button
+  // release from them and leave them rotating on every mouse move.
+  if (V3.on || e.button !== 0) return;
+  dragging = { x: e.clientX, y: e.clientY }; stage.classList.add('drag'); stage.setPointerCapture(e.pointerId);
+});
+stage.addEventListener('pointermove', (e) => {
+  if (V3.on) return;
+  if (S.res) {
+    const r = stage.getBoundingClientRect();
+    const p = fromView(e.clientX - r.left, e.clientY - r.top);
+    $('coords').textContent = `X ${(p.x * S.res.pixelMm[0]).toFixed(2)} mm · Y ${(p.y * S.res.pixelMm[1]).toFixed(2)} mm`;
+  }
+  if (!dragging) return;
+  S.view.ox += e.clientX - dragging.x; S.view.oy += e.clientY - dragging.y;
+  dragging = { x: e.clientX, y: e.clientY };
+  draw();
+});
+const endDrag = () => { dragging = null; stage.classList.remove('drag'); };
+stage.addEventListener('pointerup', endDrag);
+stage.addEventListener('pointercancel', endDrag);
+window.addEventListener('resize', () => { draw(); drawChart(); resize3D(); });
+
+// ---------------------------------------------------------------- drawing
+let rafPending = false;
+function draw() { if (!rafPending) { rafPending = true; requestAnimationFrame(() => { rafPending = false; drawNow(); }); } }
+
+function rgba(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return ((a & 255) << 24 | (n & 255) << 16 | ((n >> 8) & 255) << 8 | (n >> 16) & 255) >>> 0;
+}
+const COL = {
+  ghost: rgba('#2d3746', 255), sup: rgba('#9aa6b6', 255), neu: rgba('#4f86d6', 255),
+  island: rgba('#ff4d5e', 255), weak: rgba('#ffc23d', 255), overhang: rgba('#ff8a3d', 255), support: rgba('#3ddc84', 255),
+  cup: rgba('#b57bff', 255), trap: rgba('#2ed3c6', 255),
+};
+
+function drawNow() {
+  const cv = $('view');
+  const { w, h, dpr } = stageSize();
+  const W = Math.max(1, Math.round(w * dpr)), Hh = Math.max(1, Math.round(h * dpr));
+  if (cv.width !== W || cv.height !== Hh) { cv.width = W; cv.height = Hh; }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#0a0d10'; ctx.fillRect(0, 0, W, Hh);
+  if (!S.res || !S.cache || S.cache.L !== S.layer) return;
+  const Hd = S.res.header, RX = Hd.resolutionX, RY = Hd.resolutionY;
+  const img = ctx.createImageData(W, Hh);
+  const px = new Uint32Array(img.data.buffer);
+  px.fill(rgba('#0a0d10', 255));
+  const s = S.view.s * dpr, ox = S.view.ox * dpr, oy = S.view.oy * dpr;
+  const fx = S.flipX, fy = S.flipY;
+
+  const fillSeg = (y, a, b, color) => {
+    let x0 = fx ? RX - b : a, x1 = fx ? RX - a : b;
+    const yy = fy ? RY - 1 - y : y;
+    let cx0 = Math.floor(x0 * s + ox), cx1 = Math.ceil(x1 * s + ox);
+    let cy0 = Math.floor(yy * s + oy), cy1 = Math.ceil((yy + 1) * s + oy);
+    if (cx1 <= cx0) cx1 = cx0 + 1; if (cy1 <= cy0) cy1 = cy0 + 1;
+    if (cx1 <= 0 || cx0 >= W || cy1 <= 0 || cy0 >= Hh) return;
+    if (cx0 < 0) cx0 = 0; if (cx1 > W) cx1 = W; if (cy0 < 0) cy0 = 0; if (cy1 > Hh) cy1 = Hh;
+    for (let r = cy0; r < cy1; r++) px.fill(color, r * W + cx0, r * W + cx1);
+  };
+
+  // screen-pixel border of the build screen
+  const { cur, prev, lab, bg, sup, neu } = S.cache;
+  if (S.ghost && prev) for (let i = 0; i < prev.n; i++) fillSeg(prev.y[i], prev.x0[i], prev.x1[i], COL.ghost);
+  for (let i = 0; i < sup.length; i += 4) fillSeg(sup[i], sup[i + 1], sup[i + 2], COL.sup);
+  for (let i = 0; i < neu.length; i += 4) fillSeg(neu[i], neu[i + 1], neu[i + 2], COL.neu);
+
+  // issue highlights on this layer
+  const here = (S.byLayer.get(S.layer) || []).filter((e) => S.filters.has(S.res.issues[e.k].type));
+  const inter = (b, c) => b.x0 <= lab.bx1[c] && lab.bx0[c] <= b.x1 && b.y0 <= lab.by1[c] && lab.by0[c] <= b.y1;
+  const compColor = new Map();
+  let overhangBoxes = [];
+  const holeBoxes = [];
+  for (const e of here) {
+    const t = S.res.issues[e.k].type;
+    if (t === 'island' || t === 'weak') {
+      for (let c = 0; c < lab.nc; c++) if (inter(e.box, c) && !(compColor.get(c) === COL.island)) compColor.set(c, COL[t]);
+    } else if (t === 'overhang' || t === 'support') overhangBoxes.push([e.box, COL[t]]);
+    else if (t === 'cup' || t === 'trap') holeBoxes.push([e.box, COL[t]]);
+  }
+  if (compColor.size) {
+    for (let i = 0; i < cur.n; i++) {
+      const col = compColor.get(lab.comp[i]);
+      if (col !== undefined) fillSeg(cur.y[i], cur.x0[i], cur.x1[i], col);
+    }
+  }
+  if (overhangBoxes.length) {
+    for (let i = 0; i < neu.length; i += 4) {
+      const y = neu[i], a = neu[i + 1], b = neu[i + 2];
+      for (const [bx, col] of overhangBoxes) {
+        if (y < bx.y0 || y > bx.y1 || b <= bx.x0 || a >= bx.x1) continue;
+        fillSeg(y, Math.max(a, bx.x0), Math.min(b, bx.x1), col);
+      }
+    }
+  }
+  if (holeBoxes.length && bg) {
+    const B = bg.B, bl = bg.lab;
+    for (let i = 0; i < B.n; i++) {
+      const c = bl.comp[i];
+      if (bl.outside[c]) continue;
+      for (const [bx, col] of holeBoxes) {
+        if (bl.bx0[c] <= bx.x1 && bx.x0 <= bl.bx1[c] && bl.by0[c] <= bx.y1 && bx.y0 <= bl.by1[c]) { fillSeg(B.y[i], B.x0[i], B.x1[i], col); break; }
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // build-screen outline and issue boxes (vector)
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const a = toView(0, 0), b = toView(RX, RY);
+  ctx.strokeStyle = '#2a333f'; ctx.lineWidth = 1;
+  ctx.strokeRect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y));
+  ctx.font = '12px system-ui, sans-serif';
+  const drawn = new Set(), labels = [];
+  for (const e of here) {
+    const iss = S.res.issues[e.k];
+    const p = toView(e.box.x0, e.box.y0), q = toView(e.box.x1, e.box.y1 + 1);
+    const x = Math.min(p.x, q.x) - 4, y = Math.min(p.y, q.y) - 4, ww = Math.abs(q.x - p.x) + 8, hh = Math.abs(q.y - p.y) + 8;
+    const selected = e.k === S.sel;
+    ctx.strokeStyle = TYPES[iss.type].color; ctx.lineWidth = selected ? 2.5 : 1.2;
+    ctx.setLineDash(selected ? [] : [5, 4]);
+    ctx.strokeRect(x, y, ww, hh);
+    ctx.setLineDash([]);
+    const key = e.k;
+    if (!drawn.has(key)) {
+      drawn.add(key);
+      const label = iss.title;
+      const tw = ctx.measureText(label).width + 10;
+      let lx = x, ly = y - 18;
+      // keep labels of boxes that overlap from covering each other
+      for (let guard = 0; guard < 8 && labels.some((q) => lx < q.x + q.w && q.x < lx + tw && ly < q.y + 18 && q.y < ly + 18); guard++) {
+        const hit = labels.find((q) => lx < q.x + q.w && q.x < lx + tw && ly < q.y + 18 && q.y < ly + 18);
+        lx = hit.x + hit.w + 3;
+      }
+      labels.push({ x: lx, y: ly, w: tw });
+      ctx.fillStyle = TYPES[iss.type].color; ctx.fillRect(lx, ly, tw, 18);
+      ctx.fillStyle = '#0b0f14'; ctx.fillText(label, lx + 5, ly + 13);
+    }
+  }
+  drawSupportPoints2D(ctx);
+}
+
+// Suggested support points: solid at (and just around) their own layer; the selected
+// issue's points are also shown as faint rings on every layer so you can see the layout.
+function drawSupportPoints2D(ctx) {
+  if (!S.filters.has('support')) return;
+  const near = 6;
+  S.res.issues.forEach((iss, k) => {
+    if (iss.type !== 'support') return;
+    for (const pt of iss.points) {
+      const d = Math.abs(pt.layer - S.layer);
+      const sel = k === S.sel;
+      if (d > near && !sel) continue;
+      const v = toView(pt.x, pt.y);
+      ctx.beginPath(); ctx.arc(v.x, v.y, d <= near ? 7 : 5, 0, Math.PI * 2);
+      if (d <= near) {
+        ctx.fillStyle = 'rgba(61,220,132,.35)'; ctx.fill();
+        ctx.strokeStyle = '#3ddc84'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(v.x - 11, v.y); ctx.lineTo(v.x + 11, v.y); ctx.moveTo(v.x, v.y - 11); ctx.lineTo(v.x, v.y + 11); ctx.lineWidth = 1; ctx.stroke();
+      } else {
+        ctx.strokeStyle = 'rgba(61,220,132,.55)'; ctx.lineWidth = 1.2; ctx.stroke();
+      }
+    }
+  });
+}
+
+// ---------------------------------------------------------------- area chart
+function drawChart() {
+  const cv = $('chart'); if (!S.res) return;
+  const r = cv.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const w = r.width, h = r.height, A = S.res.areaMm2, n = A.length;
+  const padL = 46, padR = 10, top = 34, bot = 18;
+  let max = 0; for (const v of A) if (v > max) max = v; max = max || 1;
+  const X = (l) => padL + (n > 1 ? l / (n - 1) : 0) * (w - padL - padR);
+  const Y = (v) => top + (1 - v / max) * (h - top - bot);
+  ctx.fillStyle = '#161b22'; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#8b97a6'; ctx.font = '11px system-ui, sans-serif';
+  ctx.fillText(`${max.toFixed(0)}`, 4, top + 4); ctx.fillText('mm²', 4, top + 16); ctx.fillText('0', 4, h - bot);
+  ctx.fillText('Blue: cured area per layer  ·  orange: estimated peel load (relative)  ·  bars: problem layers  ·  click to jump', padL, 12);
+  ctx.strokeStyle = '#2a333f'; ctx.beginPath(); ctx.moveTo(padL, h - bot + .5); ctx.lineTo(w - padR, h - bot + .5); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(X(0), Y(0));
+  const step = Math.max(1, Math.floor(n / (w * 2)));
+  for (let l = 0; l < n; l += step) ctx.lineTo(X(l), Y(A[l]));
+  ctx.lineTo(X(n - 1), Y(A[n - 1])); ctx.lineTo(X(n - 1), Y(0)); ctx.closePath();
+  ctx.fillStyle = 'rgba(106,168,255,.18)'; ctx.fill();
+  ctx.strokeStyle = '#6aa8ff'; ctx.lineWidth = 1.2; ctx.stroke();
+  const P = S.res.peelLoad; let pmax = 0; for (const v of P) if (v > pmax) pmax = v;
+  if (pmax > 0) {
+    ctx.beginPath();
+    for (let l = 0; l < n; l += step) { const y = top + (1 - P[l] / pmax) * (h - top - bot); l ? ctx.lineTo(X(l), y) : ctx.moveTo(X(l), y); }
+    ctx.strokeStyle = '#ff9f55'; ctx.lineWidth = 1.2; ctx.stroke();
+  }
+  // issue lanes
+  const lanes = Object.keys(TYPES);
+  for (const iss of S.res.issues) {
+    if (!S.filters.has(iss.type)) continue;
+    const lane = lanes.indexOf(iss.type);
+    const y = 18 + lane * 2.4;
+    ctx.fillStyle = TYPES[iss.type].color;
+    ctx.fillRect(X(iss.first) - 1, y, Math.max(2.5, X(iss.last) - X(iss.first) + 2), 2.2);
+  }
+  ctx.strokeStyle = '#e6ebf1'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(X(S.layer) + .5, 14); ctx.lineTo(X(S.layer) + .5, h - bot); ctx.stroke();
+  ctx.fillStyle = '#e6ebf1'; ctx.fillText(`L${S.layer}`, Math.min(X(S.layer) + 4, w - 40), h - 4);
+  cv._X = { padL, padR, n, w };
+}
+(() => {
+  const cv = $('chart'); let down = false;
+  const go = (e) => {
+    if (!S.res || !cv._X) return;
+    const r = cv.getBoundingClientRect(), { padL, padR, n, w } = cv._X;
+    const f = (e.clientX - r.left - padL) / (w - padL - padR);
+    setLayer(Math.round(f * (n - 1)));
+  };
+  cv.addEventListener('pointerdown', (e) => { down = true; cv.setPointerCapture(e.pointerId); go(e); });
+  cv.addEventListener('pointermove', (e) => { if (down) go(e); });
+  cv.addEventListener('pointerup', () => { down = false; });
+})();
+
+// ---------------------------------------------------------------- thresholds dialog
+$('btnSettings').onclick = () => { fillDialog(S.opts); $('dlg').showModal(); };
+$('dlgCancel').onclick = () => $('dlg').close();
+$('dlgReset').onclick = () => fillDialog(C.DEFAULT_OPTS);
+$('dlgApply').onclick = async () => {
+  for (const [k, , , step] of OPT_INFO) {
+    if (Array.isArray(step)) { S.opts[k] = $('opt_' + k).value; continue; }
+    const v = parseFloat($('opt_' + k).value); if (isFinite(v)) S.opts[k] = v;
+  }
+  $('dlg').close();
+  try { await runAnalysis(); } catch (e) { /* shown */ }
+};
+function fillDialog(o) {
+  $('dlgBody').innerHTML = OPT_INFO.map(([k, label, help, step]) => {
+    const ctl = Array.isArray(step)
+      ? `<select id="opt_${k}" style="background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:5px 8px;width:100%">${step.map((v) => `<option ${v === o[k] ? 'selected' : ''}>${v}</option>`).join('')}</select>`
+      : `<input type="number" id="opt_${k}" step="${step}" value="${o[k]}">`;
+    return `<div class="row"><div>${label}<small>${help}</small></div>${ctl}</div>`;
+  }).join('');
+}
+
+// ---------------------------------------------------------------- 3D view
+const V3 = { on: false, renderer: null, scene: null, camera: null, controls: null, group: null, mesh: null, plate: null, layerPlane: null, clip: null, meshFile: null, meshThr: null, building: false };
+const TYPE_PRIORITY = ['island', 'trap', 'cup', 'support', 'weak', 'overhang'];
+
+function init3D() {
+  if (V3.renderer) return true;
+  if (!window.THREE) { alert('3D view is unavailable in this browser.'); return false; }
+  const T = THREE;
+  const r = new T.WebGLRenderer({ canvas: $('view3'), antialias: true });
+  r.setPixelRatio(window.devicePixelRatio || 1);
+  r.localClippingEnabled = true;
+  r.setClearColor(0x0a0d10);
+  V3.renderer = r;
+  V3.scene = new T.Scene();
+  V3.camera = new T.PerspectiveCamera(40, 1, 0.5, 5000);
+  V3.camera.position.set(150, 150, 250);
+  V3.controls = new T.OrbitControls(V3.camera, $('view3'));
+  V3.controls.enableDamping = false;
+  V3.controls.addEventListener('change', render3D);
+  V3.scene.add(new T.HemisphereLight(0xdfe8f5, 0x1a1f26, 0.75));
+  const key = new T.DirectionalLight(0xffffff, 0.75);
+  key.position.set(1, 2, 1.5);
+  V3.camera.add(key);
+  V3.scene.add(V3.camera);
+  V3.group = new T.Group();
+  V3.scene.add(V3.group);
+  V3.clip = new T.Plane(new T.Vector3(0, -1, 0), 1e6);
+  $('view3').addEventListener('dblclick', pick3D);
+  return true;
+}
+
+function set3D(on) {
+  if (on && !S.res) return;
+  if (on && !init3D()) return;
+  V3.on = on;
+  endDrag();
+  $('stage').classList.toggle('v3', on);
+  document.querySelector('.toolbar').classList.toggle('is3d', on);
+  $('btn3d').classList.toggle('on', on);
+  $('btn3d').textContent = on ? '2D' : '3D';
+  if (!on) { draw(); return; }
+  resize3D();
+  if (!V3.mesh) buildMesh3D(); else { updateCap(); render3D(); }
+}
+
+function dropMesh() {
+  if (V3.mesh) { V3.group.remove(V3.mesh); V3.mesh.geometry.dispose(); V3.mesh = null; }
+  if (V3.plate) { V3.group.remove(V3.plate); V3.plate = null; }
+  if (V3.layerPlane) { V3.group.remove(V3.layerPlane); V3.layerPlane = null; }
+  if (V3.capTex) { V3.capTex.dispose(); V3.capTex = null; }
+  if (V3.markers) { V3.group.remove(V3.markers); V3.markers = null; }
+}
+
+function buildMesh3D() {
+  if (V3.building || !S.res) return;
+  const box = S.res.modelBox;
+  if (!box) { alert('This file has no cured layers to show.'); return; }
+  V3.building = true;
+  showBusy('Building 3D model…', 0);
+  const worker = makeWorker();
+  const fileAtStart = S.file, thr = S.opts.threshold;
+  const finish = (m) => {
+    V3.building = false; hideBusy();
+    if (fileAtStart !== S.file) return;
+    makeMesh(m); V3.meshFile = fileAtStart; V3.meshThr = thr;
+    frame3D(); updateCap();
+  };
+  const fail = (msg) => { V3.building = false; showError(new Error('Could not build the 3D model: ' + msg)); };
+  if (!worker) {
+    S.file.arrayBuffer().then((buf) => finish(C.buildMesh(buf, { threshold: thr }, box))).catch((e) => fail(e.message));
+    return;
+  }
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'progress') { $('busyText').textContent = `Building 3D model: layer ${m.d} of ${m.t}…`; $('busyBar').style.width = (m.d / m.t * 100) + '%'; }
+    else if (m.type === 'done') { worker.terminate(); $('busyText').textContent = 'Preparing 3D view…'; setTimeout(() => finish(m.res), 20); }
+    else { worker.terminate(); fail(m.message); }
+  };
+  worker.onerror = (e) => { worker.terminate(); fail(e.message || 'worker error'); };
+  worker.postMessage({ type: 'mesh', file: S.file, box, opts: { threshold: thr } });
+}
+
+function makeMesh(m) {
+  const T = THREE, h = S.res.header;
+  dropMesh();
+  // core gives (x, y, z) = (screen X mm, screen Y mm, height mm); three.js is Y-up → (x, z, y).
+  const src = m.positions, n = src.length / 3;
+  const pos = new Float32Array(src.length);
+  for (let i = 0; i < n; i++) { pos[i * 3] = src[i * 3]; pos[i * 3 + 1] = src[i * 3 + 2]; pos[i * 3 + 2] = src[i * 3 + 1]; }
+  const idx = m.indices; // swapping two axes mirrors the mesh, so reverse the winding
+  for (let i = 0; i < idx.length; i += 3) { const t = idx[i + 1]; idx[i + 1] = idx[i + 2]; idx[i + 2] = t; }
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.BufferAttribute(pos, 3));
+  g.setAttribute('color', new T.BufferAttribute(new Float32Array(src.length), 3));
+  g.setIndex(new T.BufferAttribute(idx, 1));
+  g.computeVertexNormals();
+  g.computeBoundingBox();
+  const mat = new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.05, side: T.DoubleSide, clippingPlanes: [V3.clip] });
+  V3.mesh = new T.Mesh(g, mat);
+  V3.mesh.userData.voxelMm = m.voxelMm;
+  V3.group.add(V3.mesh);
+  // build plate
+  const pw = h.displayWidth, pd = h.displayHeight;
+  const plate = new T.Mesh(new T.BoxGeometry(pw, 1, pd), new T.MeshStandardMaterial({ color: 0x3a434f, roughness: 0.4, metalness: 0.5, transparent: true, opacity: 1 }));
+  // outline stays visible when the plate turns see-through
+  plate.add(new T.LineSegments(new T.EdgesGeometry(plate.geometry), new T.LineBasicMaterial({ color: 0x5b6b80 })));
+  plate.position.set(pw / 2, -0.5, pd / 2);
+  V3.plate = plate; V3.group.add(plate);
+  // current-layer plane, covering the model's footprint plus a margin
+  const mb = S.res.modelBox, [pxMm, pyMm] = S.res.pixelMm;
+  const mpx = Math.round(4 / pxMm), mpy = Math.round(4 / pyMm);
+  const reg = { x0: mb.x0 - mpx, y0: mb.y0 - mpy, x1: mb.x1 + mpx, y1: mb.y1 + 1 + mpy };
+  const pwMm = (reg.x1 - reg.x0) * pxMm, pdMm = (reg.y1 - reg.y0) * pyMm;
+  V3.planeMatGhost = new T.MeshBasicMaterial({ color: 0x6aa8ff, transparent: true, opacity: 0.1, side: T.DoubleSide, depthWrite: false });
+  V3.capCanvas = document.createElement('canvas');
+  const k = Math.min(1, 1536 / Math.max(reg.x1 - reg.x0, (reg.y1 - reg.y0) * pyMm / pxMm));
+  V3.capCanvas.width = Math.max(1, Math.round((reg.x1 - reg.x0) * k));
+  V3.capCanvas.height = Math.max(1, Math.round((reg.y1 - reg.y0) * k * pyMm / pxMm));
+  V3.capTex = new T.CanvasTexture(V3.capCanvas);
+  V3.capTex.magFilter = T.NearestFilter;
+  V3.planeMatCap = new T.MeshBasicMaterial({ map: V3.capTex, transparent: true, side: T.DoubleSide, depthWrite: false });
+  V3.capRegion = reg; V3.capLayer = -1;
+  const lp = new T.Mesh(new T.PlaneGeometry(1, 1), V3.planeMatGhost);
+  lp.rotation.x = -Math.PI / 2;
+  lp.scale.set(pwMm, pdMm, 1);
+  lp.position.set(reg.x0 * pxMm + pwMm / 2, 0, reg.y0 * pyMm + pdMm / 2);
+  lp.renderOrder = 2;
+  const edge = new T.LineSegments(new T.EdgesGeometry(new T.PlaneGeometry(1, 1)), new T.LineBasicMaterial({ color: 0x6aa8ff }));
+  lp.add(edge);
+  V3.layerPlane = lp; V3.group.add(lp);
+  V3.planeEdge = edge;
+  applyFlip3D();
+  colorMesh();
+}
+
+function colorMesh() {
+  if (!V3.mesh) return;
+  const g = V3.mesh.geometry, pos = g.attributes.position.array, col = g.attributes.color.array;
+  const r = S.res, lh = r.header.layerHeight || 0.05, [pxMm, pyMm] = r.pixelMm;
+  const vm = V3.mesh.userData.voxelMm, mx = 2 * vm[0] / pxMm, my = 2 * vm[1] / pyMm;
+  const zPad = Math.max(1, Math.ceil(vm[2] / lh));
+  const base = new THREE.Color('#a9b4c2');
+  const tc = {}; for (const t of TYPE_PRIORITY) tc[t] = new THREE.Color(TYPES[t].color);
+  for (let i = 0; i < pos.length; i += 3) {
+    const x = pos[i] / pxMm, y = pos[i + 2] / pyMm, l = Math.floor(pos[i + 1] / lh);
+    let best = -1;
+    for (let dl = -zPad; dl <= zPad && best !== 0; dl++) {
+      const list = S.byLayer.get(l + dl);
+      if (!list) continue;
+      for (const e of list) {
+        const t = r.issues[e.k].type, pr = TYPE_PRIORITY.indexOf(t);
+        if (pr < 0 || !S.filters.has(t) || (best >= 0 && pr >= best)) continue;
+        const b = e.box, hollow = t === 'cup' || t === 'trap';
+        const ex = hollow ? Math.max(mx, 1 / pxMm) : mx, ey = hollow ? Math.max(my, 1 / pyMm) : my;
+        if (x >= b.x0 - ex && x <= b.x1 + ex && y >= b.y0 - ey && y <= b.y1 + ey) best = pr;
+      }
+    }
+    const c = best >= 0 ? tc[TYPE_PRIORITY[best]] : base;
+    col[i] = c.r; col[i + 1] = c.g; col[i + 2] = c.b;
+  }
+  g.attributes.color.needsUpdate = true;
+  buildSupportMarkers();
+  render3D();
+}
+
+function buildSupportMarkers() {
+  if (V3.markers) { V3.group.remove(V3.markers); V3.markers.traverse((o) => { if (o.geometry) o.geometry.dispose(); }); V3.markers = null; }
+  if (!V3.mesh || !S.filters.has('support')) return;
+  const T = THREE, [pxMm, pyMm] = S.res.pixelMm, lh = S.res.header.layerHeight || 0.05;
+  const grp = new T.Group();
+  const coneMat = new T.MeshBasicMaterial({ color: 0x3ddc84, clippingPlanes: [V3.clip] });
+  const lineMat = new T.LineDashedMaterial({ color: 0x3ddc84, dashSize: 0.8, gapSize: 0.6, transparent: true, opacity: 0.7, clippingPlanes: [V3.clip] });
+  const coneH = 1.6, coneR = 0.55;
+  const cone = new T.ConeGeometry(coneR, coneH, 14);
+  for (const iss of S.res.issues) {
+    if (iss.type !== 'support') continue;
+    for (const pt of iss.points) {
+      const x = pt.x * pxMm, z = pt.y * pyMm, y = pt.layer * lh;
+      const m = new T.Mesh(cone, coneMat);
+      m.position.set(x, y - coneH / 2, z); // tip touches the surface that needs support
+      grp.add(m);
+      const lg = new T.BufferGeometry().setFromPoints([new T.Vector3(x, 0, z), new T.Vector3(x, y - coneH, z)]);
+      const line = new T.Line(lg, lineMat); line.computeLineDistances(); grp.add(line);
+    }
+  }
+  V3.markers = grp; V3.group.add(grp);
+}
+
+function layerTop(L) { return (L + 1) * (S.res.header.layerHeight || 0.05); }
+
+function update3DLayer() {
+  if (!V3.mesh || !S.res) return;
+  const y = layerTop(S.layer);
+  V3.layerPlane.position.y = y;
+  const cut = $('cut3d').checked;
+  V3.clip.constant = cut ? y + 1e-3 : 1e6;
+  V3.layerPlane.material = cut && V3.capLayer === S.layer ? V3.planeMatCap : V3.planeMatGhost;
+  render3D();
+}
+
+// Paint the exact pixels of the selected layer onto the cut, using the 2D view's colours.
+function updateCap() {
+  if (!V3.mesh || !V3.on || !$('cut3d').checked || !S.cache || S.cache.L !== S.layer) { update3DLayer(); return; }
+  const cv = V3.capCanvas, reg = V3.capRegion, W = cv.width, H = cv.height;
+  const kx = W / (reg.x1 - reg.x0), ky = H / (reg.y1 - reg.y0);
+  const ctx = cv.getContext('2d');
+  const img = ctx.createImageData(W, H);
+  const px = new Uint32Array(img.data.buffer);
+  const seg = (y, a, b, col) => {
+    let r0 = Math.floor((y - reg.y0) * ky), r1 = Math.ceil((y + 1 - reg.y0) * ky);
+    let c0 = Math.floor((a - reg.x0) * kx), c1 = Math.ceil((b - reg.x0) * kx);
+    if (r1 <= r0) r1 = r0 + 1; if (c1 <= c0) c1 = c0 + 1;
+    r0 = Math.max(0, r0); r1 = Math.min(H, r1); c0 = Math.max(0, c0); c1 = Math.min(W, c1);
+    for (let r = r0; r < r1; r++) px.fill(col, r * W + c0, r * W + c1);
+  };
+  const { cur, lab, sup, neu } = S.cache;
+  for (let i = 0; i < sup.length; i += 4) seg(sup[i], sup[i + 1], sup[i + 2], COL.sup);
+  for (let i = 0; i < neu.length; i += 4) seg(neu[i], neu[i + 1], neu[i + 2], COL.neu);
+  const here = (S.byLayer.get(S.layer) || []).filter((e) => S.filters.has(S.res.issues[e.k].type));
+  for (const e of here) {
+    const t = S.res.issues[e.k].type, b = e.box;
+    if (t === 'island' || t === 'weak') {
+      for (let i = 0; i < cur.n; i++) {
+        const c = lab.comp[i];
+        if (b.x0 <= lab.bx1[c] && lab.bx0[c] <= b.x1 && b.y0 <= lab.by1[c] && lab.by0[c] <= b.y1) seg(cur.y[i], cur.x0[i], cur.x1[i], COL[t]);
+      }
+    } else if (t === 'overhang') {
+      for (let i = 0; i < neu.length; i += 4) {
+        const y = neu[i], a = neu[i + 1], bb = neu[i + 2];
+        if (y >= b.y0 && y <= b.y1 && bb > b.x0 && a < b.x1) seg(y, Math.max(a, b.x0), Math.min(bb, b.x1), COL.overhang);
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  V3.capTex.needsUpdate = true;
+  V3.capLayer = S.layer;
+  update3DLayer();
+}
+
+// ---- dragging the layer plane up and down
+function handleHit(e) {
+  if (!V3.layerPlane) return false;
+  const r = $('view3').getBoundingClientRect();
+  const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(ndc, V3.camera);
+  // work in the plate's own frame (unaffected by Flip X/Y): where does the ray cross the layer's height?
+  const inv = new THREE.Matrix4().copy(V3.group.matrixWorld).invert();
+  const lr = ray.ray.clone().applyMatrix4(inv);
+  const lp = V3.layerPlane, pt = new THREE.Vector3();
+  if (!lr.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -lp.position.y), pt)) return false;
+  // distance from that point to the outline (inside or outside), in mm
+  const hx = lp.scale.x / 2, hz = lp.scale.y / 2;
+  const ox = Math.abs(pt.x - lp.position.x) - hx, oz = Math.abs(pt.z - lp.position.z) - hz;
+  const d = ox > 0 || oz > 0 ? Math.hypot(Math.max(ox, 0), Math.max(oz, 0)) : Math.min(-ox, -oz);
+  // tolerance of roughly 12 screen pixels at the current zoom
+  const camDist = lr.origin.distanceTo(pt);
+  const tol = camDist * Math.tan((V3.camera.fov * Math.PI / 180) / 2) * 2 * (12 / r.height);
+  return d <= tol;
+}
+function screenPxPerMm() {
+  const a = new THREE.Vector3(), b = new THREE.Vector3();
+  V3.layerPlane.getWorldPosition(a); b.copy(a); b.y += 1;
+  a.project(V3.camera); b.project(V3.camera);
+  const h = $('view3').getBoundingClientRect().height;
+  return ((b.y - a.y) / 2) * h; // screen pixels the plane moves up per mm of height
+}
+let layerDrag = null;
+stage.addEventListener('pointerdown', (e) => {
+  if (!V3.on || e.button !== 0 || !handleHit(e)) return;
+  e.stopPropagation(); e.preventDefault(); // keep the orbit controls out of it
+  layerDrag = { y: e.clientY, L: S.layer, ppm: screenPxPerMm() };
+  V3.planeEdge.material.color.set(0xffffff); render3D();
+}, true);
+window.addEventListener('pointermove', (e) => {
+  if (layerDrag) {
+    const lh = S.res.header.layerHeight || 0.05;
+    const ppm = Math.abs(layerDrag.ppm) < 0.05 ? 0.05 * Math.sign(layerDrag.ppm || 1) : layerDrag.ppm;
+    setLayer(layerDrag.L + Math.round((layerDrag.y - e.clientY) / ppm / lh));
+    return;
+  }
+  if (V3.on && V3.layerPlane && e.buttons === 0 && e.target === $('view3')) {
+    const over = handleHit(e);
+    $('view3').style.cursor = over ? 'ns-resize' : '';
+    const col = over ? 0xd6e6ff : 0x6aa8ff;
+    if (V3.planeEdge.material.color.getHex() !== col) { V3.planeEdge.material.color.set(col); render3D(); }
+  }
+});
+window.addEventListener('pointerup', () => {
+  if (!layerDrag) return;
+  layerDrag = null; if (V3.planeEdge) V3.planeEdge.material.color.set(0x6aa8ff); render3D();
+});
+
+function applyFlip3D() {
+  if (!V3.group || !S.res) return;
+  const h = S.res.header;
+  V3.group.scale.set(S.flipX ? -1 : 1, 1, S.flipY ? -1 : 1);
+  V3.group.position.set(S.flipX ? h.displayWidth : 0, 0, S.flipY ? h.displayHeight : 0);
+  render3D();
+}
+
+function frame3D(center, size) {
+  if (!V3.mesh) return;
+  const bb = V3.mesh.geometry.boundingBox;
+  const c = center || new THREE.Vector3().addVectors(bb.min, bb.max).multiplyScalar(0.5);
+  if (!center) c.applyMatrix4(V3.group.matrixWorld);
+  const s = size || bb.getSize(new THREE.Vector3()).length();
+  const dir = new THREE.Vector3(0.9, 0.75, 1.2).normalize();
+  V3.controls.target.copy(c);
+  V3.camera.position.copy(c).addScaledVector(dir, Math.max(s, 5) * 1.1);
+  V3.camera.near = Math.max(0.05, s / 500); V3.camera.far = s * 50 + 1000; V3.camera.updateProjectionMatrix();
+  V3.controls.update();
+  render3D();
+}
+
+function focus3D(iss) {
+  if (!V3.mesh) return;
+  const b = iss.bboxMm, lh = S.res.header.layerHeight || 0.05;
+  const c = new THREE.Vector3((b.x0 + b.x1) / 2, ((iss.first + iss.last) / 2 + 0.5) * lh, (b.y0 + b.y1) / 2);
+  c.applyMatrix4(V3.group.matrixWorld);
+  const size = Math.max(b.x1 - b.x0, b.y1 - b.y0, (iss.last - iss.first + 1) * lh, 4);
+  frame3D(c, size * 2.2);
+}
+
+function pick3D(e) {
+  if (!V3.mesh) return;
+  const r = $('view3').getBoundingClientRect();
+  const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(ndc, V3.camera);
+  const hits = ray.intersectObject(V3.mesh).filter((hh) => !$('cut3d').checked || hh.point.y <= V3.clip.constant);
+  if (!hits.length) return;
+  setLayer(Math.floor(hits[0].point.y / (S.res.header.layerHeight || 0.05)));
+}
+
+function resize3D() {
+  if (!V3.renderer || !V3.on) return;
+  const { w, h } = stageSize();
+  V3.renderer.setSize(w, h, false);
+  V3.camera.aspect = w / Math.max(1, h); V3.camera.updateProjectionMatrix();
+  render3D();
+}
+
+let r3Pending = false;
+function render3D() {
+  if (!V3.renderer || !V3.on || r3Pending) return;
+  r3Pending = true;
+  requestAnimationFrame(() => { r3Pending = false; updatePlateOpacity(); V3.renderer.render(V3.scene, V3.camera); });
+}
+
+// Viewed from underneath, the solid plate would hide the whole model: fade it out instead.
+// Height is measured in the plate's own frame, so flipping X/Y doesn't affect it.
+function updatePlateOpacity() {
+  if (!V3.plate) return;
+  const cam = V3.camera.position.clone();
+  V3.group.worldToLocal(cam);
+  const below = cam.y < 0.05; // plate top is at height 0
+  const m = V3.plate.material, op = below ? 0.12 : 1;
+  if (m.opacity !== op) { m.opacity = op; m.depthWrite = !below; }
+}
+
+// ---------------------------------------------------------------- report export
+$('btnExport').onclick = () => {
+  const r = S.res, q = (s) => '"' + String(s).replace(/"/g, '""') + '"';
+  const rows = [['Severity', 'Type', 'First layer', 'Last layer', 'Z from (mm)', 'Z to (mm)', 'X (mm)', 'Y (mm)', 'Description', 'Suggested support points X;Y;Z (mm)']];
+  const [pxMm, pyMm] = r.pixelMm;
+  for (const i of r.issues) rows.push([
+    ['', 'Low', 'Medium', 'High'][i.severity], i.title, i.first, i.last,
+    r.index.posZ[i.first].toFixed(2), r.index.posZ[i.last].toFixed(2),
+    ((i.bboxMm.x0 + i.bboxMm.x1) / 2).toFixed(1), ((i.bboxMm.y0 + i.bboxMm.y1) / 2).toFixed(1), i.text,
+    (i.points || []).map((p) => `${(p.x * pxMm).toFixed(2)};${(p.y * pyMm).toFixed(2)};${r.index.posZ[p.layer].toFixed(2)}`).join(' | ')]);
+  for (const s of r.settings) rows.push([['', 'Low', 'Medium', 'High'][s.severity], 'Setting: ' + s.title, '', '', '', '', '', '', s.text]);
+  const csv = rows.map((r) => r.map(q).join(',')).join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = (S.file.name.replace(/\.goo$/i, '') || 'print') + ' - check report.csv';
+  a.click();
+};
+</script>
+</body>
+</html>
