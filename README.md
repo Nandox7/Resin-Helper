@@ -1,4 +1,4 @@
-# Resin Helper (prototype)
+# Resin Helper
 
 Checks a sliced Elegoo `.goo` file for support and print problems before you send it to the printer, and shows each problem on a layer-by-layer viewer.
 
