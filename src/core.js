@@ -19,7 +19,9 @@
     bridgeLayers: 2,            // a tiny island that joins the plate-connected model within this many layers…
     bridgeMaxArea: 0.5,         // mm²  …and never gets bigger than this is the first sliver of a bridge, not an island
     weakMinArea: 5,             // mm²  – only judge support strength for parts at least this big
-    peelMode: 'auto',           // 'auto' | 'tilt' | 'lift'  (auto: tilt for "Ultra" printers)
+    peelMode: 'auto',           // 'auto' | 'measured' | 'tilt' | 'lift'  (auto: printer's measured profile if known, else tilt for "Ultra" printers)
+    plateTerm: 'on',            // measured model: include the build-plate-near-the-film pull in the first millimetres
+    profile: null,              // printer profile (peel + timing); null = pick a built-in one from the printer name
     tiltAxis: 'worst',          // 'worst' | 'x' | 'y'  – direction the peel line sweeps across the screen
     strengthFactor: 1,          // calibration multiplier on support strength (1 = uncalibrated default)
     minSafety: 1,               // flag parts whose estimated safety factor is below this
@@ -207,6 +209,7 @@
       dataOff: new Float64Array(n), dataLen: new Uint32Array(n),
       posZ: new Float32Array(n), exposure: new Float32Array(n),
       liftHeight: new Float32Array(n), liftSpeed: new Float32Array(n), pwm: new Uint16Array(n),
+      waitBeforeCure: new Float32Array(n), waitAfterCure: new Float32Array(n), waitAfterLift: new Float32Array(n),
     };
     const t = h.layerDefAddress;
     if (t + n * 36 > buf.byteLength) throw new Error('The .ctb layer table is truncated.');
@@ -219,6 +222,7 @@
       if (addr + len > buf.byteLength) throw new Error('Layer ' + i + ' points outside the file (damaged or truncated .ctb).');
       L.dataOff[i] = addr; L.dataLen[i] = len;
       L.liftHeight[i] = h.liftHeight; L.liftSpeed[i] = h.liftSpeed; L.pwm[i] = h.lightPWM;
+      L.waitBeforeCure[i] = dv.getFloat32(o + 8, true); // CTB: light-off delay before the exposure
       // v3+ keeps per-layer lift settings in an 84-byte record just before the image
       if (h.version >= 3 && addr >= 84) {
         const e = addr - 84;
@@ -248,6 +252,7 @@
       dataOff: new Float64Array(n), dataLen: new Uint32Array(n),
       posZ: new Float32Array(n), exposure: new Float32Array(n),
       liftHeight: new Float32Array(n), liftSpeed: new Float32Array(n), pwm: new Uint16Array(n),
+      waitBeforeCure: new Float32Array(n), waitAfterCure: new Float32Array(n), waitAfterLift: new Float32Array(n),
     };
     let o = start;
     for (let i = 0; i < n; i++) {
@@ -257,6 +262,9 @@
       L.liftHeight[i] = dv.getFloat32(o + 30, false);
       L.liftSpeed[i] = dv.getFloat32(o + 34, false);
       L.pwm[i] = dv.getUint16(o + 62, false);
+      L.waitAfterCure[i] = dv.getFloat32(o + 18, false);
+      L.waitAfterLift[i] = dv.getFloat32(o + 22, false);
+      L.waitBeforeCure[i] = dv.getFloat32(o + 26, false);
       const len = u32be(bytes, o + 66);
       L.dataOff[i] = o + LAYERDEF_SIZE;
       L.dataLen[i] = len;
@@ -566,7 +574,42 @@
   const STRENGTH_BASE = {
     tilt: 13,    // index per mm of peel-line width, per mm² of support  (SF≈1 ≈ 20 mm wide part on 1.5 mm²)
     lift: 3700,  // suction index per mm² of support (SF≈1 ≈ Ø20 mm disc on 1.5 mm² at the reference speed)
+    measured: 0.9, // printer-log units per mm² of support (SF≈1 ≈ 20 mm wide compact part on 1.5 mm²)
   };
+
+  // Printer profiles measured from printer logs. Peel loads are in the log's own (uncalibrated)
+  // force units: only their relative size matters. Per part: kArea·area + kEdge·(edge length along
+  // screen Y). Whole layer adds a constant baseline and a pull from the build plate being close to
+  // the film, fading with height: plateA·exp(−Z/plateLambda).
+  // Timing: extra seconds per layer on top of the file's own exposure and wait-before-cure.
+  const BUILTIN_PROFILES = [
+    {
+      match: /saturn 4 ultra/i,
+      name: 'Elegoo Saturn 4 Ultra',
+      source: 'measured: MG996R lid v3 printer log, 14 Dec 2026',
+      peel: { base: 1.91, kArea: 0.0019, kEdge: 0.0187, plateA: 173, plateLambda: 0.63 },
+      timing: { startup: 126, bottom: 52, transition: 19.5, slow: 8.6, slowLayers: 50, normal: 4.5 },
+    },
+  ];
+  function profileFor(h, opts) {
+    if (opts && opts.profile) return opts.profile;
+    const ident = (h.machineName || '') + ' ' + (h.machineType || '');
+    return BUILTIN_PROFILES.find((p) => p.match.test(ident)) || null;
+  }
+
+  // Print time: file's exposure + wait-before-cure per layer, plus the printer's own overheads.
+  function estimateTime(h, idx, timing) {
+    if (!timing) return null;
+    const N = h.layerCount, nb = h.bottomLayerCount || 0, nt = h.transitionLayerCount || 0;
+    let t = timing.startup || 0;
+    const parts = { startup: t, bottom: 0, transition: 0, slow: 0, normal: 0 };
+    for (let L = 0; L < N; L++) {
+      const cat = L < nb ? 'bottom' : L < nb + nt ? 'transition' : L < (timing.slowLayers || 0) ? 'slow' : 'normal';
+      const dt = (idx.exposure[L] || 0) + (idx.waitBeforeCure[L] || 0) + (idx.waitAfterCure[L] || 0) + (idx.waitAfterLift[L] || 0) + (timing[cat] || 0);
+      parts[cat] += dt; t += dt;
+    }
+    return { seconds: t, parts };
+  }
 
   // Tilt release: the film comes away along a line sweeping across the layer, so the peak
   // pull follows the widest cross-section along that line, not the total area.
@@ -706,7 +749,12 @@
     const lh = h.layerHeight || (N > 1 ? idx.posZ[1] - idx.posZ[0] : 0.05);
     const islandMinPx = Math.max(2, opts.islandMinArea / pxArea);
     const ident = (h.machineName + ' ' + h.machineType).toLowerCase();
-    const peelMode = opts.peelMode === 'tilt' || opts.peelMode === 'lift' ? opts.peelMode : (/ultra|tilt/.test(ident) ? 'tilt' : 'lift');
+    const profile = profileFor(h, opts);
+    let peelMode = ['tilt', 'lift', 'measured'].includes(opts.peelMode) ? opts.peelMode : (profile && profile.peel ? 'measured' : (/ultra|tilt/.test(ident) ? 'tilt' : 'lift'));
+    if (peelMode === 'measured' && !(profile && profile.peel)) peelMode = /ultra|tilt/.test(ident) ? 'tilt' : 'lift';
+    const PP = peelMode === 'measured' ? profile.peel : null;
+    const plateOn = opts.plateTerm !== 'off';
+    const layerEdgeY = new Float32Array(N), platePull = new Float32Array(N);
     const grid = peelMode === 'lift' ? new SuctionGrid(W, H, pxMm, pyMm, opts.cellMm) : null;
     const strengthK = STRENGTH_BASE[peelMode] * opts.strengthFactor;
     const loadMinPx = 1 / pxArea; // parts under 1 mm² carry negligible peel load
@@ -752,6 +800,7 @@
       const R = decodeRuns(bytes, idx.dataOff[L], idx.dataLen[L], W, H, opts.threshold, idx.codec);
       if (!R.checksumOk) checksumBad++;
       const S = label(R, true);
+      layerEdgeY[L] = R.n * 2 * pyMm; // edge length along screen Y: every run has two ends, one pixel row tall
       if (R.n) {
         if (mb.l0 < 0) mb.l0 = L;
         mb.l1 = L;
@@ -793,7 +842,20 @@
 
       // ---- peel load per part
       let load;
-      if (peelMode === 'tilt') {
+      if (peelMode === 'measured') {
+        // edge length along screen Y = each run end is one pixel row tall
+        const edge = new Float64Array(S.nc);
+        for (let i = 0; i < R.n; i++) edge[S.comp[i]] += 2 * pyMm;
+        load = new Float64Array(S.nc);
+        let tl = PP.base, te = 0;
+        for (let c = 0; c < S.nc; c++) {
+          load[c] = PP.kArea * S.area[c] * pxArea + PP.kEdge * edge[c];
+          tl += load[c]; te += edge[c];
+        }
+        const z = idx.posZ[L] || (L + 1) * lh;
+        platePull[L] = plateOn && PP.plateA > 0 && PP.plateLambda > 0 ? PP.plateA * Math.exp(-z / PP.plateLambda) : 0;
+        peelLoad[L] = tl + platePull[L];
+      } else if (peelMode === 'tilt') {
         const t = tiltLoads(R, S, pxMm, pyMm, W, loadMinPx, opts.tiltAxis);
         load = t.load; peelLoad[L] = t.layerLoad;
       } else {
@@ -978,9 +1040,11 @@
         case 'weak': {
           g.title = 'Weak support';
           g.severity = g.m.minSf < opts.minSafety * 0.4 ? 3 : 2;
-          const why = peelMode === 'tilt'
-            ? `the tilt peel pulls across up to ${fmt(g.m.load, 1)} mm of this part`
-            : `the lift suction on this part reaches a load index of ${fmt(g.m.load, 0)}`;
+          const why = peelMode === 'measured'
+            ? `the peel pull on this part reaches about ${g.m.load.toFixed(2)} units on your printer's measured scale`
+            : peelMode === 'tilt'
+              ? `the tilt peel pulls across up to ${fmt(g.m.load, 1)} mm of this part`
+              : `the lift suction on this part reaches a load index of ${fmt(g.m.load, 0)}`;
           g.text = `Estimated safety factor ${g.m.minSf.toFixed(2)}× (below ${opts.minSafety}×), ${range}: ${why}, but at its narrowest it is held by only about ${fmt(g.m.minSupport, 2)} mm² of support. The tips may snap or the part may tear off. Add more or thicker supports.${opts.strengthFactor === 1 ? ' (Uncalibrated estimate.)' : ''}`;
           break;
         }
@@ -1020,11 +1084,17 @@
     const settings = checkSettings(h, idx, areaMm2, checksumBad);
     const skip = Math.min(N - 1, (h.bottomLayerCount || 0) + (h.transitionLayerCount || 0));
     let pk = skip; for (let i = skip + 1; i < N; i++) if (peelLoad[i] > peelLoad[pk]) pk = i;
-    if (N > 1 && peelLoad[pk] > 0) settings.push({ severity: 1, title: 'Highest peel load', text: `Layer ${pk} (Z ${(idx.posZ[pk] || 0).toFixed(2)} mm) has the strongest estimated peel pull above the bottom layers${peelMode === 'tilt' ? ` (peel line ${peelLoad[pk].toFixed(1)} mm wide)` : ''}. If prints fail, check this height first.` });
+    if (N > 1 && peelLoad[pk] > 0) {
+      const plateShare = peelLoad[pk] > 0 ? platePull[pk] / peelLoad[pk] : 0;
+      settings.push({ severity: 1, title: 'Highest peel load', text: `Layer ${pk} (Z ${(idx.posZ[pk] || 0).toFixed(2)} mm) has the strongest estimated peel pull above the bottom layers${peelMode === 'tilt' ? ` (peel line ${peelLoad[pk].toFixed(1)} mm wide)` : ''}` +
+        (plateShare > 0.5 ? `, mostly because the build plate is still close to the film there (the first ~${(3 * PP.plateLambda).toFixed(1)} mm pull hardest on this printer). The support bases just above the raft take this load.` : '.') + ' If prints fail, check this height first.' });
+    }
+    const time = estimateTime(h, idx, profile && profile.timing);
     return {
       header: h, opts,
-      index: { codec: idx.codec, dataOff: idx.dataOff, dataLen: idx.dataLen, posZ: idx.posZ, exposure: idx.exposure },
-      areaMm2, issues, settings, truncated, bridges, peelMode, peelLoad, minSafety, modelBox: mb.l0 < 0 ? null : mb,
+      index: { codec: idx.codec, dataOff: idx.dataOff, dataLen: idx.dataLen, posZ: idx.posZ, exposure: idx.exposure, waitBeforeCure: idx.waitBeforeCure, waitAfterCure: idx.waitAfterCure, waitAfterLift: idx.waitAfterLift },
+      areaMm2, issues, settings, truncated, bridges, peelMode, peelLoad, minSafety, layerEdgeY, platePull, time,
+      profile: profile ? { name: profile.name, source: profile.source, peel: profile.peel, timing: profile.timing } : null, modelBox: mb.l0 < 0 ? null : mb,
       pixelMm: [pxMm, pyMm], seconds: (Date.now() - t0) / 1000,
     };
   }
@@ -1298,7 +1368,7 @@
     return m;
   }
 
-  const api = { detectFormat, buildVolume, surfaceNets, buildMesh, SuctionGrid, DEFAULT_OPTS, HEADER_READ_BYTES, parseHeader, decodePreview, indexLayers, decodeRuns, label, buildBackground, overlapPairs, analyze };
+  const api = { BUILTIN_PROFILES, profileFor, estimateTime, detectFormat, buildVolume, surfaceNets, buildMesh, SuctionGrid, DEFAULT_OPTS, HEADER_READ_BYTES, parseHeader, decodePreview, indexLayers, decodeRuns, label, buildBackground, overlapPairs, analyze };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ResinCore = api;
 })(typeof self !== 'undefined' ? self : this);
