@@ -16,6 +16,8 @@
   const DEFAULT_OPTS = {
     threshold: 128,             // grey value at or above which a pixel counts as cured
     islandMinArea: 0.02,        // mm²  – ignore specks smaller than this
+    bridgeLayers: 2,            // a tiny island that joins the plate-connected model within this many layers…
+    bridgeMaxArea: 0.5,         // mm²  …and never gets bigger than this is the first sliver of a bridge, not an island
     weakMinArea: 5,             // mm²  – only judge support strength for parts at least this big
     peelMode: 'auto',           // 'auto' | 'tilt' | 'lift'  (auto: tilt for "Ultra" printers)
     tiltAxis: 'worst',          // 'worst' | 'x' | 'y'  – direction the peel line sweeps across the screen
@@ -49,7 +51,82 @@
     return s.trim();
   }
 
+  // ---------------------------------------------------------------- formats
+  // Elegoo .goo (open, big-endian) and unencrypted Chitubox .ctb v2–v4 (little-endian).
+  // Encrypted Chitubox files are recognised but not read: the app explains how to convert them.
+  const CTB_MAGIC = 0x12FD0086, CTB4_MAGIC = 0x12FD0106, CTB_ENC_MAGIC = 0x12FD0107, CBDDLP_MAGIC = 0x12FD0019;
+  const CONVERT_HINT = 'Open it in the free UVtools and use File › Convert to › .goo, then load the .goo here.';
+
+  function detectFormat(buf) {
+    if (buf.byteLength < 112) return 'unknown';
+    const dv = new DataView(buf);
+    let goo = buf.byteLength >= 12;
+    for (let i = 0; i < 8 && goo; i++) if (dv.getUint8(4 + i) !== MAGIC[i]) goo = false;
+    if (goo) return 'goo';
+    const m = dv.getUint32(0, true);
+    if (m === CTB_MAGIC || m === CTB4_MAGIC) return 'ctb';
+    if (m === CTB_ENC_MAGIC) return 'ctb-encrypted';
+    if (m === CBDDLP_MAGIC) return 'cbddlp';
+    return 'unknown';
+  }
+
   function parseHeader(buf) {
+    const f = detectFormat(buf);
+    if (f === 'goo') return parseGooHeader(buf);
+    if (f === 'ctb') return parseCtbHeader(buf);
+    if (f === 'ctb-encrypted') throw new Error('This .ctb file is encrypted (the format used by newer Chitubox versions), so Resin Helper cannot read it. ' + CONVERT_HINT);
+    if (f === 'cbddlp') throw new Error('This is an older .cbddlp / .photon file, which Resin Helper does not read yet. ' + CONVERT_HINT);
+    throw new Error('This is not a .goo or .ctb file that Resin Helper recognises.');
+  }
+
+  function readStrLE(dv, off, len) {
+    let s = '';
+    for (let i = 0; i < len && off + i < dv.byteLength; i++) { const c = dv.getUint8(off + i); if (!c) break; s += String.fromCharCode(c); }
+    return s.trim();
+  }
+
+  // Unencrypted Chitubox CTB (v2–v4). Field order from the open catibo spec / UVtools.
+  // Optional blocks are read only if they fall inside `buf`, so a partial read (for the
+  // preview) never fails.
+  function parseCtbHeader(buf) {
+    const dv = new DataView(buf);
+    const u32 = (o) => dv.getUint32(o, true), f32 = (o) => dv.getFloat32(o, true), u16 = (o) => dv.getUint16(o, true);
+    const inBuf = (o, n) => o > 0 && o + n <= buf.byteLength;
+    const h = { format: 'ctb' };
+    h.version = u32(4);
+    h.displayWidth = f32(8); h.displayHeight = f32(12); h.machineZ = f32(16);
+    h.layerHeight = f32(32); h.exposureTime = f32(36); h.bottomExposureTime = f32(40); h.lightOffDelay = f32(44);
+    h.bottomLayerCount = u32(48); h.resolutionX = u32(52); h.resolutionY = u32(56);
+    h.previewLargeOffset = u32(60); h.layerDefAddress = u32(64); h.layerCount = u32(68); h.previewSmallOffset = u32(72);
+    h.printTime = u32(76); h.projectorType = u32(80);
+    const ppOff = u32(84), ppSize = u32(88);
+    h.antiAliasingLevel = u32(92); h.lightPWM = u16(96); h.bottomLightPWM = u16(98);
+    h.encryptionKey = u32(100);
+    const siOff = u32(104), siSize = u32(108);
+    h.headerSize = 112;
+    h.mirrorX = h.projectorType === 1; h.mirrorY = false;
+    h.softwareName = 'Chitubox format'; h.softwareVersion = 'CTB v' + h.version;
+    h.machineName = ''; h.machineType = '';
+    h.liftHeight = 0; h.liftSpeed = 0; h.bottomLiftHeight = 0; h.bottomLiftSpeed = 0; h.retractSpeed = 0;
+    h.volume = 0; h.transitionLayerCount = 0;
+    if (ppSize >= 44 && inBuf(ppOff, 44)) {
+      h.bottomLiftHeight = f32(ppOff); h.bottomLiftSpeed = f32(ppOff + 4);
+      h.liftHeight = f32(ppOff + 8); h.liftSpeed = f32(ppOff + 12); h.retractSpeed = f32(ppOff + 16);
+      h.volume = f32(ppOff + 20); h.materialGrams = f32(ppOff + 24); h.materialCost = f32(ppOff + 28);
+    }
+    if (siSize >= 64 && inBuf(siOff, 64)) {
+      const nameAddr = u32(siOff + 28), nameSize = u32(siOff + 32);
+      if (nameSize > 0 && nameSize < 512 && inBuf(nameAddr, nameSize)) h.machineName = readStrLE(dv, nameAddr, nameSize);
+      const aa = u32(siOff + 44); if (aa > 0 && aa <= 16) h.antiAliasingLevel = aa;
+      h.transitionLayerCount = u32(siOff + 60);
+      if (h.transitionLayerCount > 10000) h.transitionLayerCount = 0;
+    }
+    if (!h.resolutionX || !h.resolutionY || !h.layerCount) throw new Error('This .ctb file has an empty resolution or layer count.');
+    if (h.encryptionKey !== 0) throw new Error('This .ctb file stores its layer images in a scrambled form, so Resin Helper cannot read them. ' + CONVERT_HINT);
+    return h;
+  }
+
+  function parseGooHeader(buf) {
     const dv = new DataView(buf);
     if (buf.byteLength < 195500) throw new Error('File is too small to be a .goo file.');
     let o = 0;
@@ -85,12 +162,14 @@
     h.printTime = u32(); h.volume = f32(); h.materialGrams = f32(); h.materialCost = f32();
     h.currency = str(8); h.layerDefAddress = u32(); h.grayScaleLevel = u8(); h.transitionLayerCount = u16();
     h.headerSize = o;
+    h.format = 'goo';
     if (!h.resolutionX || !h.resolutionY || !h.layerCount) throw new Error('Header has an empty resolution or layer count.');
     return h;
   }
 
   // 290×290 RGB565 big-endian preview → RGBA bytes
   function decodePreview(buf, h, big) {
+    if (h.format !== 'goo') return null;
     const size = big ? 290 : 116;
     const off = big ? h.bigPreviewOffset : h.smallPreviewOffset;
     const dv = new DataView(buf);
@@ -118,6 +197,39 @@
   }
 
   function indexLayers(buf, h) {
+    return h.format === 'ctb' ? indexCtbLayers(buf, h) : indexGooLayers(buf, h);
+  }
+
+  function indexCtbLayers(buf, h) {
+    const dv = new DataView(buf), n = h.layerCount;
+    const L = {
+      codec: 'ctb',
+      dataOff: new Float64Array(n), dataLen: new Uint32Array(n),
+      posZ: new Float32Array(n), exposure: new Float32Array(n),
+      liftHeight: new Float32Array(n), liftSpeed: new Float32Array(n), pwm: new Uint16Array(n),
+    };
+    const t = h.layerDefAddress;
+    if (t + n * 36 > buf.byteLength) throw new Error('The .ctb layer table is truncated.');
+    for (let i = 0; i < n; i++) {
+      const o = t + i * 36;
+      L.posZ[i] = dv.getFloat32(o, true);
+      L.exposure[i] = dv.getFloat32(o + 4, true);
+      const addr = dv.getUint32(o + 20, true) * 4294967296 + dv.getUint32(o + 12, true);
+      const len = dv.getUint32(o + 16, true);
+      if (addr + len > buf.byteLength) throw new Error('Layer ' + i + ' points outside the file (damaged or truncated .ctb).');
+      L.dataOff[i] = addr; L.dataLen[i] = len;
+      L.liftHeight[i] = h.liftHeight; L.liftSpeed[i] = h.liftSpeed; L.pwm[i] = h.lightPWM;
+      // v3+ keeps per-layer lift settings in an 84-byte record just before the image
+      if (h.version >= 3 && addr >= 84) {
+        const e = addr - 84;
+        const lhh = dv.getFloat32(e + 40, true), lss = dv.getFloat32(e + 44, true);
+        if (lhh >= 0 && lhh < 100 && lss >= 0 && lss < 10000) { L.liftHeight[i] = lhh; L.liftSpeed[i] = lss; }
+      }
+    }
+    return L;
+  }
+
+  function indexGooLayers(buf, h) {
     const bytes = new Uint8Array(buf);
     const dv = new DataView(buf);
     let start = -1;
@@ -132,6 +244,7 @@
     if (start < 0) throw new Error('Could not find the layer data in this file.');
     const n = h.layerCount;
     const L = {
+      codec: 'goo',
       dataOff: new Float64Array(n), dataLen: new Uint32Array(n),
       posZ: new Float32Array(n), exposure: new Float32Array(n),
       liftHeight: new Float32Array(n), liftSpeed: new Float32Array(n), pwm: new Uint16Array(n),
@@ -183,7 +296,8 @@
   }
 
   // Decode one layer's RLE stream into runs of pixels >= threshold.
-  function decodeRuns(bytes, off, len, W, H, thr) {
+  function decodeRuns(bytes, off, len, W, H, thr, codec) {
+    if (codec === 'ctb') return decodeRunsCtb(bytes, off, len, W, H, thr);
     const R = new Runs(1024);
     if (len <= 3) return R.finalize(H);
     if (bytes[off] !== 0x55) throw new Error('Layer image data does not start with the expected marker.');
@@ -215,6 +329,46 @@
       prev = color;
       if (stride <= 0) continue;
       if (p + stride > total) stride = total - p;
+      if (color >= thr) {
+        let a = p;
+        const e = p + stride;
+        while (a < e) {
+          const y = (a / W) | 0;
+          const rs = y * W;
+          const ee = e < rs + W ? e : rs + W;
+          const x0 = a - rs, x1 = ee - rs;
+          const n = R.n;
+          if (n > 0 && R.y[n - 1] === y && R.x1[n - 1] === x0) R.x1[n - 1] = x1;
+          else R.push(y, x0, x1);
+          a = ee;
+        }
+      }
+      p += stride;
+    }
+    return R.finalize(H);
+  }
+
+  // CTB "RLE7": one byte per record, bits 6–0 = grey (0–127), bit 7 = a run length follows.
+  // Run length: 1–4 big-endian bytes, prefix 0 / 10 / 110 / 1110 gives 7 / 14 / 21 / 28 bits.
+  function decodeRunsCtb(bytes, off, len, W, H, thr) {
+    const R = new Runs(1024);
+    const end = off + len, total = W * H;
+    let i = off, p = 0;
+    while (i < end && p < total) {
+      const b = bytes[i++];
+      const v7 = b & 0x7F;
+      let stride = 1;
+      if (b & 0x80) {
+        const c = bytes[i];
+        if ((c & 0x80) === 0) { stride = c; i += 1; }
+        else if ((c & 0xC0) === 0x80) { stride = ((c & 0x3F) << 8) | bytes[i + 1]; i += 2; }
+        else if ((c & 0xE0) === 0xC0) { stride = ((c & 0x1F) << 16) | (bytes[i + 1] << 8) | bytes[i + 2]; i += 3; }
+        else if ((c & 0xF0) === 0xE0) { stride = ((c & 0x0F) * 16777216) + (bytes[i + 1] << 16) + (bytes[i + 2] << 8) + bytes[i + 3]; i += 4; }
+        else throw new Error('Unexpected run length in .ctb layer data.');
+      }
+      if (stride <= 0) continue;
+      if (p + stride > total) stride = total - p;
+      const color = (v7 << 1) | (v7 & 1); // 127 → 255
       if (color >= thr) {
         let a = p;
         const e = p + stride;
@@ -561,6 +715,7 @@
     const areaMm2 = new Float32Array(N);
     let rawCount = 0, truncated = false, checksumBad = 0;
 
+    const joins = []; // [layer, x0, y0, x1, y1] where floating material joins the plate-connected model
     const raw = (type, layer, bbox, m) => {
       if (rawCount > opts.maxIssues * 40) { truncated = true; return; }
       rawCount++;
@@ -594,7 +749,7 @@
     let prevTot = 0;
 
     for (let L = 0; L < N; L++) {
-      const R = decodeRuns(bytes, idx.dataOff[L], idx.dataLen[L], W, H, opts.threshold);
+      const R = decodeRuns(bytes, idx.dataOff[L], idx.dataLen[L], W, H, opts.threshold, idx.codec);
       if (!R.checksumOk) checksumBad++;
       const S = label(R, true);
       if (R.n) {
@@ -623,11 +778,15 @@
             const key = c * K + p;
             pairs.set(key, (pairs.get(key) || 0) + ov);
           });
+          const fromFloating = new Uint8Array(S.nc);
           for (const [key, ov] of pairs) {
             const c = Math.floor(key / K), p = key - c * K;
             ovSum[c] += ov;
             if (pAnch[p]) { anch[c] = 1; strSum[c] += Math.min(pStr[p], ov); }
+            else fromFloating[c] = 1;
           }
+          // a floating piece that merges into plate-connected material here: remember where
+          for (let c = 0; c < S.nc; c++) if (anch[c] && fromFloating[c]) joins.push([L, S.bx0[c], S.by0[c], S.bx1[c], S.by1[c]]);
         }
         for (let c = 0; c < S.nc; c++) strength[c] = Math.min(S.area[c], strSum[c]);
       }
@@ -721,7 +880,8 @@
             if (lab.outside[k]) continue;
             const ps = parents.get(k);
             let c;
-            if (!ps || !ps.size) c = cavNew(L, !ventNow[k]);
+            // At layer 0 the "lid" is the build plate itself (e.g. openings in a raft): not a suction cup.
+            if (!ps || !ps.size) c = cavNew(L, !ventNow[k] && L > 0);
             else { let it = null; for (const v of ps) it = it === null ? cavFind(v) : cavUnion(it, v); c = it; }
             if (ventNow[k]) cavVent(c, L);
             holeCav[k] = cavFind(c);
@@ -778,8 +938,19 @@
       return { type, first: s, last: e, bbox: bb, layerBoxes, m };
     }
 
+    let bridges = 0;
+    const margin = Math.ceil(2 / pxMm);
     for (const g of grouper.groups) {
       delete g.curBox; delete g.prevBox;
+      if (g.type === 'island') {
+        const j = joins.find((q) => q[0] === g.last + 1 && near({ x0: q[1], y0: q[2], x1: q[3], y1: q[4] }, g.bbox, margin));
+        if (j) {
+          g.m.joinsAt = j[0];
+          // The first sliver(s) of a bridge between supports: unconnected for a layer or two, then
+          // bonded on both sides. Too small and short-lived to fail, so it isn't reported.
+          if (g.last - g.first + 1 <= opts.bridgeLayers && g.m.area <= opts.bridgeMaxArea) { bridges++; continue; }
+        }
+      }
       issues.push(g);
     }
     if (mb.l0 >= 0 && opts.supportReach > 0) {
@@ -800,7 +971,9 @@
         case 'island':
           g.title = 'Unsupported island';
           g.severity = 3;
-          g.text = `A separate piece of resin starts at layer ${g.first} with nothing beneath it and stays unconnected to the plate for ${span} layer${span > 1 ? 's' : ''} (up to ${fmt(g.m.area, 2)} mm²). It will cure onto the FEP or float in the vat. Add a support under it.`;
+          g.text = `A separate piece of resin starts at layer ${g.first} with nothing beneath it and stays unconnected to the plate for ${span} layer${span > 1 ? 's' : ''} (up to ${fmt(g.m.area, 2)} mm²)` +
+            (g.m.joinsAt !== undefined ? `, then joins the rest of the model at layer ${g.m.joinsAt}. Until then it can cure onto the FEP, and a seam or blob often forms where it joins.` : `. It will cure onto the FEP or float in the vat.`) +
+            ' Add a support under it.';
           break;
         case 'weak': {
           g.title = 'Weak support';
@@ -850,8 +1023,8 @@
     if (N > 1 && peelLoad[pk] > 0) settings.push({ severity: 1, title: 'Highest peel load', text: `Layer ${pk} (Z ${(idx.posZ[pk] || 0).toFixed(2)} mm) has the strongest estimated peel pull above the bottom layers${peelMode === 'tilt' ? ` (peel line ${peelLoad[pk].toFixed(1)} mm wide)` : ''}. If prints fail, check this height first.` });
     return {
       header: h, opts,
-      index: { dataOff: idx.dataOff, dataLen: idx.dataLen, posZ: idx.posZ, exposure: idx.exposure },
-      areaMm2, issues, settings, truncated, peelMode, peelLoad, minSafety, modelBox: mb.l0 < 0 ? null : mb,
+      index: { codec: idx.codec, dataOff: idx.dataOff, dataLen: idx.dataLen, posZ: idx.posZ, exposure: idx.exposure },
+      areaMm2, issues, settings, truncated, bridges, peelMode, peelLoad, minSafety, modelBox: mb.l0 < 0 ? null : mb,
       pixelMm: [pxMm, pyMm], seconds: (Date.now() - t0) / 1000,
     };
   }
@@ -889,7 +1062,10 @@
     const thr = (opts && opts.threshold) || 128;
     const bw = (box.x1 - box.x0) * pxMm, bd = (box.y1 - box.y0 + 1) * pyMm, bh = (box.l1 - box.l0 + 1) * lh;
     const v = Math.max(pxMm, pyMm, lh, (opts && opts.voxelMm) || 0, Math.cbrt(bw * bd * bh / maxVox));
-    const sx = Math.max(1, Math.round(v / pxMm)), sy = Math.max(1, Math.round(v / pyMm)), lz = Math.max(1, Math.round(v / lh));
+    // opts.native: one voxel per screen pixel per layer (close-up view)
+    const sx = opts && opts.native ? 1 : Math.max(1, Math.round(v / pxMm));
+    const sy = opts && opts.native ? 1 : Math.max(1, Math.round(v / pyMm));
+    const lz = opts && opts.native ? 1 : Math.max(1, Math.round(v / lh));
     const nx = Math.ceil((box.x1 - box.x0) / sx) + 2, ny = Math.ceil((box.y1 - box.y0 + 1) / sy) + 2;
     const nz = Math.ceil((box.l1 - box.l0 + 1) / lz) + 2;
     const vol = new Uint8Array(nx * ny * nz);
@@ -898,7 +1074,7 @@
     for (let k = 0; k < nz - 2; k++) {
       slab.fill(0);
       for (let L = box.l0 + k * lz; L < Math.min(box.l1 + 1, box.l0 + (k + 1) * lz); L++) {
-        const R = decodeRuns(bytes, idx.dataOff[L], idx.dataLen[L], W, H, thr);
+        const R = decodeRuns(bytes, idx.dataOff[L], idx.dataLen[L], W, H, thr, idx.codec);
         for (let i = 0; i < R.n; i++) {
           const cy = ((R.y[i] - box.y0) / sy | 0) + 1;
           const a = R.x0[i] - box.x0, b = R.x1[i] - box.x0;
@@ -1122,7 +1298,7 @@
     return m;
   }
 
-  const api = { buildVolume, surfaceNets, buildMesh, SuctionGrid, DEFAULT_OPTS, HEADER_READ_BYTES, parseHeader, decodePreview, indexLayers, decodeRuns, label, buildBackground, overlapPairs, analyze };
+  const api = { detectFormat, buildVolume, surfaceNets, buildMesh, SuctionGrid, DEFAULT_OPTS, HEADER_READ_BYTES, parseHeader, decodePreview, indexLayers, decodeRuns, label, buildBackground, overlapPairs, analyze };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ResinCore = api;
 })(typeof self !== 'undefined' ? self : this);

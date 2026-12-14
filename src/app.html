@@ -71,6 +71,8 @@ button.on { background: #24436e; border-color: var(--accent); }
 .lay3d input[type=range] { writing-mode: vertical-lr; direction: rtl; flex: 1; min-height: 60px; width: 26px; margin: 0; accent-color: var(--accent); cursor: ns-resize; }
 .lay3d label { font-size: 11.5px; color: #c4ccd6; display: flex; gap: 5px; align-items: flex-start; cursor: pointer; line-height: 1.25; }
 .lay3d label input { margin: 1px 0 0; }
+.lay3d .dinfo { font-size: 10.5px; color: var(--muted); text-align: center; line-height: 1.25; }
+.lay3d button.on { background: #24436e; border-color: var(--accent); }
 .legend { position: absolute; left: 10px; bottom: 10px; background: rgba(15,18,22,.85); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12px; display: flex; gap: 12px; flex-wrap: wrap; max-width: calc(100% - 20px); pointer-events: none; }
 .legend span { display: inline-flex; align-items: center; gap: 5px; color: #c4ccd6; }
 .legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
@@ -109,8 +111,8 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
     <span class="spacer"></span>
     <button id="btnSettings" disabled>Thresholds</button>
     <button id="btnExport" disabled>Download report</button>
-    <button class="primary" id="btnOpen">Open .goo file</button>
-    <input type="file" id="fileInput" accept=".goo" hidden>
+    <button class="primary" id="btnOpen">Open .goo / .ctb file</button>
+    <input type="file" id="fileInput" accept=".goo,.ctb" hidden>
   </header>
   <div class="main">
     <aside>
@@ -139,13 +141,15 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
       <div class="stage" id="stage">
         <canvas id="view"></canvas>
         <canvas id="view3"></canvas>
-        <div class="hint3d">Drag: rotate · Right-drag: pan · Wheel: zoom · Drag the blue outline: move layer · Double-click: go to that layer</div>
+        <div class="hint3d">Drag: rotate · Right-drag: pan · Wheel: zoom · Drag the blue outline: move layer · Double-click: centre here + go to that layer · Close-up: full resolution around the view centre</div>
         <div class="lay3d">
           <div class="lab"><b id="l3num">0</b><span id="l3z">Z 0.00 mm</span></div>
           <button id="l3up" title="Layer up (→ / ↑, Shift = 10)">▲</button>
           <input type="range" id="slider3" min="0" max="0" value="0" title="Drag to move the layer">
           <button id="l3dn" title="Layer down (← / ↓, Shift = 10)">▼</button>
           <label title="Hide everything above the selected layer and show that layer's exact pixels on the cut"><input type="checkbox" id="cut3d"> Show only up to this layer</label>
+          <button id="detail3d" title="Rebuild a 6 mm cube around the point you are looking at, at the print's full resolution (every pixel, every layer)">Close-up</button>
+          <div id="detailInfo" class="dinfo"></div>
         </div>
         <div class="legend">
           <span><i style="background:#9aa6b6"></i>Rests on layer below</span>
@@ -168,7 +172,7 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
 <div class="drop" id="drop">
   <div class="box">
     <h2>Check a resin print before you run it</h2>
-    <p>Drop an Elegoo <b>.goo</b> file here (export it from Lychee or Chitubox), or use <b>Open .goo file</b>.</p>
+    <p>Drop a sliced <b>.goo</b> (Elegoo) or <b>.ctb</b> (Chitubox) file here, or use <b>Open .goo / .ctb file</b>.</p>
     <ul>
       <li><b>Islands</b>: resin with nothing under it</li>
       <li><b>Weak supports</b>: big layers held up by a few thin tips</li>
@@ -177,7 +181,7 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
       <li><b>Sudden area jumps</b> and risky print settings</li>
     </ul>
     <p>Everything runs in this browser. Your file is never uploaded.</p>
-    <p style="font-size:12.5px">Have a .ctb file? Open it in the free UVtools and use <i>File › Convert to › .goo</i>.</p>
+    <p style="font-size:12.5px">Encrypted .ctb files from newer Chitubox versions can't be read directly: open them in the free UVtools and use <i>File › Convert to › .goo</i>.</p>
   </div>
 </div>
 
@@ -216,6 +220,8 @@ const TYPES = {
 const OPT_INFO = [
   ['threshold', 'Cured pixel threshold', 'Grey level (0–255) at or above which an anti-aliased pixel counts as cured.', 1],
   ['islandMinArea', 'Smallest island (mm²)', 'Ignore unsupported specks smaller than this.', 0.01],
+  ['bridgeLayers', 'Bridge allowance (layers)', 'A small island that joins the plate-connected model within this many layers is treated as the first sliver of a bridge, e.g. a brace between two supports, and not reported. 0 reports every island.', 1],
+  ['bridgeMaxArea', 'Bridge allowance: largest sliver (mm²)', 'Only islands no bigger than this count as bridge slivers.', 0.05],
   ['overhangMaxDist', 'Overhang distance (mm)', 'Flag new resin cured further than this from the layer below.', 0.1],
   ['overhangCheckMinArea', 'Overhang minimum new area (mm²)', 'Only measure overhang distance when a part grows by at least this much in one layer.', 0.1],
   ['peelMode', 'Peel model', 'Tilt release (Saturn 4 Ultra, Mars 5 Ultra…) or straight lift. Auto picks tilt when the printer name contains “Ultra”.', ['auto', 'tilt', 'lift']],
@@ -366,8 +372,10 @@ function onResult(res) {
 
 function drawThumb(buf, h) {
   try {
-    const p = C.decodePreview(buf, h, true);
     const ctx = $('thumb').getContext('2d');
+    ctx.clearRect(0, 0, 290, 290);
+    const p = C.decodePreview(buf, h, true);
+    if (!p) return; // no preview for .ctb yet
     ctx.putImageData(new ImageData(p.data, p.width, p.height), 0, 0);
   } catch (e) { /* preview optional */ }
 }
@@ -414,7 +422,7 @@ function selectIssue(k) {
   if (el) el.scrollIntoView({ block: 'nearest' });
   zoomTo(i.bbox);
   setLayer(i.first);
-  if (V3.on) focus3D(i);
+  if (V3.on) { focus3D(i); if (V3.detail) buildDetail(); }
 }
 
 function stepIssue(dir) {
@@ -472,7 +480,7 @@ async function loadLayer(L) {
     if (l < 0) return null;
     const off = idx.dataOff[l], len = idx.dataLen[l];
     const buf = await S.file.slice(off, off + len).arrayBuffer();
-    return C.decodeRuns(new Uint8Array(buf), 0, len, h.resolutionX, h.resolutionY, S.opts.threshold);
+    return C.decodeRuns(new Uint8Array(buf), 0, len, h.resolutionX, h.resolutionY, S.opts.threshold, idx.codec);
   };
   const [cur, prev] = await Promise.all([read(L), read(L - 1)]);
   if (tok !== S.token) return;
@@ -839,6 +847,7 @@ function set3D(on) {
 }
 
 function dropMesh() {
+  dropDetail();
   if (V3.mesh) { V3.group.remove(V3.mesh); V3.mesh.geometry.dispose(); V3.mesh = null; }
   if (V3.plate) { V3.group.remove(V3.plate); V3.plate = null; }
   if (V3.layerPlane) { V3.group.remove(V3.layerPlane); V3.layerPlane = null; }
@@ -846,39 +855,43 @@ function dropMesh() {
   if (V3.markers) { V3.group.remove(V3.markers); V3.markers = null; }
 }
 
+// Run the mesh builder in a worker (or on this page if workers are blocked).
+function meshJob(box, opts, label) {
+  return new Promise((resolve, reject) => {
+    showBusy(label + '…', 0);
+    const worker = makeWorker();
+    if (!worker) {
+      S.file.arrayBuffer().then((buf) => resolve(C.buildMesh(buf, opts, box))).catch(reject);
+      return;
+    }
+    worker.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === 'progress') { $('busyText').textContent = `${label}: layer ${m.d} of ${m.t}…`; $('busyBar').style.width = (m.d / m.t * 100) + '%'; }
+      else if (m.type === 'done') { worker.terminate(); $('busyText').textContent = 'Preparing 3D view…'; setTimeout(() => resolve(m.res), 20); }
+      else { worker.terminate(); reject(new Error(m.message)); }
+    };
+    worker.onerror = (e) => { worker.terminate(); reject(new Error(e.message || 'worker error')); };
+    worker.postMessage({ type: 'mesh', file: S.file, box, opts });
+  });
+}
+
 function buildMesh3D() {
   if (V3.building || !S.res) return;
   const box = S.res.modelBox;
   if (!box) { alert('This file has no cured layers to show.'); return; }
   V3.building = true;
-  showBusy('Building 3D model…', 0);
-  const worker = makeWorker();
   const fileAtStart = S.file, thr = S.opts.threshold;
-  const finish = (m) => {
+  meshJob(box, { threshold: thr }, 'Building 3D model').then((m) => {
     V3.building = false; hideBusy();
     if (fileAtStart !== S.file) return;
     makeMesh(m); V3.meshFile = fileAtStart; V3.meshThr = thr;
     frame3D(); updateCap();
-  };
-  const fail = (msg) => { V3.building = false; showError(new Error('Could not build the 3D model: ' + msg)); };
-  if (!worker) {
-    S.file.arrayBuffer().then((buf) => finish(C.buildMesh(buf, { threshold: thr }, box))).catch((e) => fail(e.message));
-    return;
-  }
-  worker.onmessage = (e) => {
-    const m = e.data;
-    if (m.type === 'progress') { $('busyText').textContent = `Building 3D model: layer ${m.d} of ${m.t}…`; $('busyBar').style.width = (m.d / m.t * 100) + '%'; }
-    else if (m.type === 'done') { worker.terminate(); $('busyText').textContent = 'Preparing 3D view…'; setTimeout(() => finish(m.res), 20); }
-    else { worker.terminate(); fail(m.message); }
-  };
-  worker.onerror = (e) => { worker.terminate(); fail(e.message || 'worker error'); };
-  worker.postMessage({ type: 'mesh', file: S.file, box, opts: { threshold: thr } });
+  }).catch((e) => { V3.building = false; showError(new Error('Could not build the 3D model: ' + e.message)); });
 }
 
-function makeMesh(m) {
-  const T = THREE, h = S.res.header;
-  dropMesh();
-  // core gives (x, y, z) = (screen X mm, screen Y mm, height mm); three.js is Y-up → (x, z, y).
+// Mesh data from the core (x, y, z) = (screen X mm, screen Y mm, height mm) → three.js (Y-up).
+function meshFromData(m) {
+  const T = THREE;
   const src = m.positions, n = src.length / 3;
   const pos = new Float32Array(src.length);
   for (let i = 0; i < n; i++) { pos[i * 3] = src[i * 3]; pos[i * 3 + 1] = src[i * 3 + 2]; pos[i * 3 + 2] = src[i * 3 + 1]; }
@@ -891,8 +904,15 @@ function makeMesh(m) {
   g.computeVertexNormals();
   g.computeBoundingBox();
   const mat = new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.05, side: T.DoubleSide, clippingPlanes: [V3.clip] });
-  V3.mesh = new T.Mesh(g, mat);
-  V3.mesh.userData.voxelMm = m.voxelMm;
+  const mesh = new T.Mesh(g, mat);
+  mesh.userData.voxelMm = m.voxelMm;
+  return mesh;
+}
+
+function makeMesh(m) {
+  const T = THREE, h = S.res.header;
+  dropMesh();
+  V3.mesh = meshFromData(m);
   V3.group.add(V3.mesh);
   // build plate
   const pw = h.displayWidth, pd = h.displayHeight;
@@ -930,9 +950,16 @@ function makeMesh(m) {
 
 function colorMesh() {
   if (!V3.mesh) return;
-  const g = V3.mesh.geometry, pos = g.attributes.position.array, col = g.attributes.color.array;
+  colorGeometry(V3.mesh);
+  if (V3.detail) colorGeometry(V3.detail.mesh);
+  buildSupportMarkers();
+  render3D();
+}
+
+function colorGeometry(mesh) {
+  const g = mesh.geometry, pos = g.attributes.position.array, col = g.attributes.color.array;
   const r = S.res, lh = r.header.layerHeight || 0.05, [pxMm, pyMm] = r.pixelMm;
-  const vm = V3.mesh.userData.voxelMm, mx = 2 * vm[0] / pxMm, my = 2 * vm[1] / pyMm;
+  const vm = mesh.userData.voxelMm, mx = Math.max(2, 2 * vm[0] / pxMm), my = Math.max(2, 2 * vm[1] / pyMm);
   const zPad = Math.max(1, Math.ceil(vm[2] / lh));
   const base = new THREE.Color('#a9b4c2');
   const tc = {}; for (const t of TYPE_PRIORITY) tc[t] = new THREE.Color(TYPES[t].color);
@@ -954,8 +981,6 @@ function colorMesh() {
     col[i] = c.r; col[i + 1] = c.g; col[i + 2] = c.b;
   }
   g.attributes.color.needsUpdate = true;
-  buildSupportMarkers();
-  render3D();
 }
 
 function buildSupportMarkers() {
@@ -1096,6 +1121,11 @@ function applyFlip3D() {
 
 function frame3D(center, size) {
   if (!V3.mesh) return;
+  if (!center && V3.detail) {
+    const bb = V3.detail.mesh.geometry.boundingBox;
+    const c = new THREE.Vector3().addVectors(bb.min, bb.max).multiplyScalar(0.5).applyMatrix4(V3.group.matrixWorld);
+    return frame3D(c, bb.getSize(new THREE.Vector3()).length() * 0.9);
+  }
   const bb = V3.mesh.geometry.boundingBox;
   const c = center || new THREE.Vector3().addVectors(bb.min, bb.max).multiplyScalar(0.5);
   if (!center) c.applyMatrix4(V3.group.matrixWorld);
@@ -1123,9 +1153,12 @@ function pick3D(e) {
   const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   const ray = new THREE.Raycaster();
   ray.setFromCamera(ndc, V3.camera);
-  const hits = ray.intersectObject(V3.mesh).filter((hh) => !$('cut3d').checked || hh.point.y <= V3.clip.constant);
+  const hits = ray.intersectObject(V3.detail ? V3.detail.mesh : V3.mesh).filter((hh) => !$('cut3d').checked || hh.point.y <= V3.clip.constant);
   if (!hits.length) return;
-  setLayer(Math.floor(hits[0].point.y / (S.res.header.layerHeight || 0.05)));
+  // centre the view on the spot (so Close-up builds around it) and jump to its layer
+  V3.controls.target.copy(hits[0].point); V3.controls.update();
+  const lp = hits[0].point.clone(); V3.group.worldToLocal(lp);
+  setLayer(Math.floor(lp.y / (S.res.header.layerHeight || 0.05)));
 }
 
 function resize3D() {
@@ -1154,6 +1187,55 @@ function updatePlateOpacity() {
   if (m.opacity !== op) { m.opacity = op; m.depthWrite = !below; }
 }
 
+// ---- full-resolution close-up
+// Rebuilds a small cube around the point the camera orbits at the print's real resolution:
+// one voxel per screen pixel and per layer, so slivers and one-layer gaps show as printed.
+const DETAIL_MM = 6;
+function buildDetail() {
+  if (!V3.mesh || V3.building) return;
+  const r = S.res, h = r.header, [pxMm, pyMm] = r.pixelMm, lh = h.layerHeight || 0.05, mb = r.modelBox;
+  const t = V3.controls.target.clone(); V3.group.worldToLocal(t);
+  const half = DETAIL_MM / 2, cl = (v, a, b) => Math.max(a, Math.min(b, v));
+  const box = {
+    x0: cl(Math.round((t.x - half) / pxMm), mb.x0, mb.x1), x1: cl(Math.round((t.x + half) / pxMm), mb.x0, mb.x1),
+    y0: cl(Math.round((t.z - half) / pyMm), mb.y0, mb.y1), y1: cl(Math.round((t.z + half) / pyMm), mb.y0, mb.y1),
+    l0: cl(Math.floor((t.y - half) / lh), mb.l0, mb.l1), l1: cl(Math.ceil((t.y + half) / lh), mb.l0, mb.l1),
+  };
+  if (box.x1 - box.x0 < 2 || box.y1 - box.y0 < 2 || box.l1 - box.l0 < 1) { alert('Point the view at the model first (select a problem, or double-click the model), then try Close-up again.'); return; }
+  V3.building = true;
+  meshJob(box, { threshold: S.opts.threshold, native: true, maxVoxels: 80e6 }, 'Building full-resolution close-up').then((m) => {
+    V3.building = false; hideBusy();
+    dropDetail();
+    const mesh = meshFromData(m);
+    V3.group.add(mesh);
+    // outline of the close-up region
+    const T = THREE;
+    const x0 = box.x0 * pxMm, x1 = box.x1 * pxMm, z0 = box.y0 * pyMm, z1 = (box.y1 + 1) * pyMm, y0 = box.l0 * lh, y1 = (box.l1 + 1) * lh;
+    const frame = new T.Box3Helper(new T.Box3(new T.Vector3(x0, y0, z0), new T.Vector3(x1, y1, z1)), 0x6aa8ff);
+    V3.group.add(frame);
+    V3.detail = { mesh, frame, box };
+    V3.mesh.visible = false;
+    colorGeometry(mesh);
+    $('detail3d').textContent = 'Full model';
+    $('detail3d').classList.add('on');
+    $('detailInfo').textContent = `${DETAIL_MM} mm close-up · ${(pxMm * 1000).toFixed(0)}×${(pyMm * 1000).toFixed(0)} µm · ${(lh * 1000).toFixed(0)} µm layers`;
+    frame3D();
+  }).catch((e) => { V3.building = false; showError(new Error('Could not build the close-up: ' + e.message)); });
+}
+function dropDetail() {
+  if (!V3.detail) return;
+  V3.group.remove(V3.detail.mesh); V3.detail.mesh.geometry.dispose();
+  V3.group.remove(V3.detail.frame);
+  V3.detail = null;
+  if (V3.mesh) V3.mesh.visible = true;
+  $('detail3d').textContent = 'Close-up'; $('detail3d').classList.remove('on');
+  $('detailInfo').textContent = '';
+}
+$('detail3d').onclick = () => {
+  if (V3.detail) { dropDetail(); frame3D(); }
+  else buildDetail();
+};
+
 // ---------------------------------------------------------------- report export
 $('btnExport').onclick = () => {
   const r = S.res, q = (s) => '"' + String(s).replace(/"/g, '""') + '"';
@@ -1168,7 +1250,7 @@ $('btnExport').onclick = () => {
   const csv = rows.map((r) => r.map(q).join(',')).join('\r\n');
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-  a.download = (S.file.name.replace(/\.goo$/i, '') || 'print') + ' - check report.csv';
+  a.download = (S.file.name.replace(/\.(goo|ctb)$/i, '') || 'print') + ' - check report.csv';
   a.click();
 };
 </script>
