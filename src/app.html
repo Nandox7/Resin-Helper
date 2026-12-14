@@ -161,6 +161,7 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
           <span><i style="background:var(--overhang)"></i>Overhang</span>
           <span><i style="background:var(--weak)"></i>Weak support</span>
           <span><i style="background:var(--support)"></i>Add supports</span>
+          <span><i style="background:#ff7fbf"></i>Pixel-grid lines</span>
           <span><i style="background:var(--cup)"></i>Suction cup</span>
           <span><i style="background:var(--trap)"></i>Resin trap</span>
         </div>
@@ -218,6 +219,7 @@ const TYPES = {
   support:  { label: 'Add supports',   color: '#3ddc84' },
   overhang: { label: 'Overhangs',      color: '#ff8a3d' },
   jump:     { label: 'Area jumps',     color: '#6aa8ff' },
+  grid:     { label: 'Pixel-grid lines', color: '#ff7fbf' },
   log:      { label: 'Printer log',    color: '#e6ebf1' },
 };
 const OPT_INFO = [
@@ -240,6 +242,8 @@ const OPT_INFO = [
   ['cupMinArea', 'Suction cup minimum area (mm²)', 'Smallest hollow cross-section reported as a suction cup.', 0.5],
   ['cupMinDepth', 'Suction cup minimum depth (mm)', 'Ignore shallower hollows, such as the openings in a lattice raft.', 0.1],
   ['trapMinVolume', 'Resin trap minimum volume (mm³)', 'Smallest enclosed hollow reported as a resin trap.', 0.5],
+  ['gridMaxAngle', 'Pixel-grid lines: largest angle (°)', 'Check straight walls up to this far off the printer’s X/Y axes for stepping lines. 0 turns the check off.', 0.5],
+  ['gridMinLength', 'Pixel-grid lines: shortest wall (mm)', 'Only check straight walls at least this long.', 1],
   ['jumpMinArea', 'Area jump minimum (mm²)', 'Minimum increase in cured area from one layer to the next.', 10],
   ['jumpPct', 'Area jump minimum (%)', 'And the layer must grow by at least this percentage.', 5],
 ];
@@ -443,10 +447,11 @@ function renderList() {
         <button id="fitTime" title="Use this log's real timing for print-time estimates on this printer">Use this log's timing</button>
         <button id="dropLog">Remove log</button></div></div>`;
   }
-  if (r.profile || loadSavedProfile(S.machine)) {
-    const saved = loadSavedProfile(S.machine);
-    html += `<div class="section-h">Printer profile</div><div class="item setting"><div class="t">${escapeHtml(r.profile ? r.profile.name : S.machine)}</div><div class="d">${escapeHtml(saved ? 'Your fitted profile: ' + saved.source + '.' : (r.profile ? 'Built-in: ' + r.profile.source + '.' : ''))} Peel forces are in grams, from the printer's calibrated force sensor. Fit only from logs recorded after calibrating the sensor.</div>` +
-      (saved ? `<div class="d" style="margin-top:6px"><button id="resetProfile">Back to the built-in profile</button></div>` : '') + `</div>`;
+  const saved = loadSavedProfile(S.machine);
+  if (saved) {
+    // only shown for a profile fitted from your own printer logs, so it can be undone
+    html += `<div class="section-h">Printer profile</div><div class="item setting"><div class="t">${escapeHtml(saved.name || S.machine)}</div><div class="d">${escapeHtml(saved.source ? saved.source.charAt(0).toUpperCase() + saved.source.slice(1) + '.' : '')}</div>` +
+      `<div class="d" style="margin-top:6px"><button id="resetProfile">Back to the built-in profile</button></div></div>`;
   }
   if (r.settings.length) {
     html += `<div class="section-h">Print settings (${r.settings.length})</div>`;
@@ -1123,7 +1128,7 @@ function fitTimingFromLog() {
 
 // ---------------------------------------------------------------- 3D view
 const V3 = { on: false, renderer: null, scene: null, camera: null, controls: null, group: null, mesh: null, plate: null, layerPlane: null, clip: null, meshFile: null, meshThr: null, building: false };
-const TYPE_PRIORITY = ['island', 'trap', 'cup', 'support', 'weak', 'overhang'];
+const TYPE_PRIORITY = ['island', 'trap', 'cup', 'support', 'weak', 'overhang', 'grid'];
 
 function init3D() {
   if (V3.renderer) return true;

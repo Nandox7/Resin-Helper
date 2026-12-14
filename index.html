@@ -161,6 +161,7 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
           <span><i style="background:var(--overhang)"></i>Overhang</span>
           <span><i style="background:var(--weak)"></i>Weak support</span>
           <span><i style="background:var(--support)"></i>Add supports</span>
+          <span><i style="background:#ff7fbf"></i>Pixel-grid lines</span>
           <span><i style="background:var(--cup)"></i>Suction cup</span>
           <span><i style="background:var(--trap)"></i>Resin trap</span>
         </div>
@@ -1346,6 +1347,8 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
     jumpPct: 100,               // %    – and the layer must grow by at least this much
     cupMinArea: 4,              // mm²  – hollow cross-section that can create suction
     cupMinDepth: 0.5,           // mm   – shallower hollows (e.g. raft lattice openings) are ignored
+    gridMaxAngle: 3,            // deg  – straight walls this close to the pixel grid show stepping lines
+    gridMinLength: 4,           // mm   – shortest straight wall to check
     supportReach: 2.5,          // mm   – underside further than this from any support needs one
     selfSupportAngle: 22,       // deg  – undersides steeper than this hold themselves up
     supportMinArea: 1.5,        // mm²  – ignore smaller unsupported patches
@@ -1591,7 +1594,7 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
     constructor(cap) {
       this.cap = cap || 1024; this.n = 0;
       this.y = new Int32Array(this.cap); this.x0 = new Int32Array(this.cap); this.x1 = new Int32Array(this.cap);
-      this.rowPtr = null; this.minY = 0; this.maxY = -1; this.checksumOk = true;
+      this.rowPtr = null; this.minY = 0; this.maxY = -1; this.checksumOk = true; this.grey = 0;
     }
     push(y, a, b) {
       if (this.n === this.cap) {
@@ -1650,6 +1653,7 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
       prev = color;
       if (stride <= 0) continue;
       if (p + stride > total) stride = total - p;
+      if (color > 0 && color < 255) R.grey += stride; // anti-aliased (grey) pixels
       if (color >= thr) {
         let a = p;
         const e = p + stride;
@@ -1690,6 +1694,7 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
       if (stride <= 0) continue;
       if (p + stride > total) stride = total - p;
       const color = (v7 << 1) | (v7 & 1); // 127 → 255
+      if (v7 > 0 && v7 < 127) R.grey += stride;
       if (color >= thr) {
         let a = p;
         const e = p + stride;
@@ -2028,6 +2033,80 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
     }
   }
 
+  // ---------------------------------------------------------------- walls nearly lined up with the pixel grid
+  // A straight wall a fraction of a degree off the screen's pixel grid can't be drawn smoothly: its
+  // edge stays in one pixel column/row, then jumps one pixel, at regular intervals. Every layer
+  // jumps at the same places, so the jumps stack into lines up the wall. Detected on the outer
+  // edges of each part: long runs where the edge moves only in single-pixel steps, all in the same
+  // direction, at regular spacing (curved surfaces step at changing spacing and are skipped).
+  function gridWalls(R, S, pxMm, pyMm, opts) {
+    const out = [];
+    const maxTan = Math.tan(opts.gridMaxAngle * Math.PI / 180);
+    const scan = (seq, pitchMm, stepMm, axis, side, posOf, c) => {
+      // seq: edge coordinate per row (or column), -1 where the part is absent
+      const minN = Math.ceil(opts.gridMinLength / pitchMm);
+      let a = 0;
+      while (a < seq.length) {
+        while (a < seq.length && seq[a] < 0) a++;
+        let b = a + 1, dir = 0;
+        while (b < seq.length && seq[b] >= 0) {
+          const d = seq[b] - seq[b - 1];
+          if (d === 0) { b++; continue; }
+          if (Math.abs(d) !== 1 || (dir && d !== dir)) break;
+          dir = d; b++;
+        }
+        const n = b - a;
+        if (n >= minN && dir) {
+          const steps = [];
+          for (let k = a + 1; k < b; k++) if (seq[k] !== seq[k - 1]) steps.push(k);
+          const gaps = []; for (let k = 1; k < steps.length; k++) gaps.push(steps[k] - steps[k - 1]);
+          let regular = true;
+          if (gaps.length >= 2) {
+            const m = gaps.reduce((x, y) => x + y, 0) / gaps.length;
+            const sd = Math.sqrt(gaps.reduce((x, y) => x + (y - m) ** 2, 0) / gaps.length);
+            regular = sd <= 0.2 * m + 1.5;
+          }
+          // angle from the spacing between steps (precise), not from steps ÷ length (coarse
+          // when only a few steps fit on the wall); needs at least two steps
+          const g2 = gaps.slice().sort((x, y) => x - y);
+          const tanA = g2.length ? stepMm / (g2[g2.length >> 1] * pitchMm) : Infinity;
+          if (regular && tanA <= maxTan && steps.length >= 2) {
+            out.push({ axis, side, dir, tan: tanA, steps: steps.length, lenMm: n * pitchMm, comp: c, box: posOf(a, b, seq) });
+          }
+        }
+        a = Math.max(b, a + 1);
+      }
+    };
+    for (let c = 0; c < S.nc; c++) {
+      const w = S.bx1[c] - S.bx0[c], hgt = S.by1[c] - S.by0[c] + 1;
+      if (w * pxMm < opts.gridMinLength && hgt * pyMm < opts.gridMinLength) continue;
+      // left/right edge per row → walls running along screen Y
+      const left = new Int32Array(hgt).fill(-1), right = new Int32Array(hgt).fill(-1);
+      // top/bottom edge per column → walls running along screen X
+      const top = new Int32Array(w + 1).fill(-1), bot = new Int32Array(w + 1).fill(-1);
+      for (let y = S.by0[c]; y <= S.by1[c]; y++) {
+        for (let i = R.rowPtr[y]; i < R.rowPtr[y + 1]; i++) {
+          if (S.comp[i] !== c) continue;
+          const k = y - S.by0[c];
+          if (left[k] < 0 || R.x0[i] < left[k]) left[k] = R.x0[i];
+          if (R.x1[i] - 1 > right[k]) right[k] = R.x1[i] - 1;
+          for (let x = R.x0[i]; x < R.x1[i]; x++) {
+            const q = x - S.bx0[c];
+            if (top[q] < 0) top[q] = y;
+            bot[q] = y;
+          }
+        }
+      }
+      const rowsBox = (a, b, seq) => { let lo = Infinity, hi = -1; for (let k = a; k < b; k++) { lo = Math.min(lo, seq[k]); hi = Math.max(hi, seq[k]); } return { x0: lo, x1: hi + 1, y0: S.by0[c] + a, y1: S.by0[c] + b - 1 }; };
+      const colsBox = (a, b, seq) => { let lo = Infinity, hi = -1; for (let k = a; k < b; k++) { lo = Math.min(lo, seq[k]); hi = Math.max(hi, seq[k]); } return { x0: S.bx0[c] + a, x1: S.bx0[c] + b, y0: lo, y1: hi }; };
+      scan(left, pyMm, pxMm, 'y', 'left', rowsBox, c);
+      scan(right, pyMm, pxMm, 'y', 'right', rowsBox, c);
+      scan(top, pxMm, pyMm, 'x', 'top', colsBox, c);
+      scan(bot, pxMm, pyMm, 'x', 'bottom', colsBox, c);
+    }
+    return out;
+  }
+
   // ---------------------------------------------------------------- grouping
   function near(a, b, m) {
     return a.x0 - m <= b.x1 && b.x0 - m <= a.x1 && a.y0 - m <= b.y1 && b.y0 - m <= a.y1;
@@ -2098,6 +2177,10 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
     let rawCount = 0, truncated = false, checksumBad = 0;
 
     const joins = []; // [layer, x0, y0, x1, y1] where floating material joins the plate-connected model
+    let greyPixels = 0, litPixels = 0;
+    const wallHits = []; // walls nearly lined up with the pixel grid, per sampled layer
+    const firstSample = Math.min(N - 1, (h.bottomLayerCount || 0) + (h.transitionLayerCount || 0) + 1);
+    const sampleEvery = Math.max(1, Math.floor((N - firstSample) / 200));
     const raw = (type, layer, bbox, m) => {
       if (rawCount > opts.maxIssues * 40) { truncated = true; return; }
       rawCount++;
@@ -2295,6 +2378,10 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
         for (let p = 0; p < pHoleCav.length; p++) if (pHoleCav[p] >= 0) cavVent(pHoleCav[p], L);
       }
 
+      greyPixels += R.grey; litPixels += tot;
+      if (opts.gridMaxAngle > 0 && L >= firstSample && (L - firstSample) % sampleEvery === 0) {
+        for (const w of gridWalls(R, S, pxMm, pyMm, opts)) { w.layer = L; wallHits.push(w); }
+      }
       P = R; PS = S; pAnch = anch; pStr = strength; prevTot = tot;
       PB = CB; pHoleCav = holeCav;
       if (onProgress && (L % 10 === 0 || L === N - 1)) onProgress(L + 1, N);
@@ -2364,6 +2451,44 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
       for (const it of supportCoverage(buf, h, idx, mb, opts, strict)) issues.push(it);
     }
 
+    // ---- group wall detections by angle: walls at the same angle share the same fix (one rotation),
+    // and on a tilted part the same wall drifts sideways from layer to layer
+    const wallGroups = [];
+    for (const w of wallHits) {
+      const ang = Math.atan(w.tan) * 180 / Math.PI;
+      let g = wallGroups.find((q) => q.axis === w.axis && Math.abs(q.ang - ang) < Math.max(0.03, 0.1 * q.ang));
+      if (!g) { g = { axis: w.axis, ang, angs: [], first: w.layer, last: w.layer, bbox: { ...w.box }, hits: [], lenMm: 0 }; wallGroups.push(g); }
+      g.angs.push(ang); g.hits.push(w);
+      g.first = Math.min(g.first, w.layer); g.last = Math.max(g.last, w.layer);
+      g.bbox = unionBox(g.bbox, w.box); g.lenMm = Math.max(g.lenMm, w.lenMm);
+      g.ang = g.angs.reduce((x, y) => x + y, 0) / g.angs.length;
+    }
+    const noAA = greyPixels === 0;
+    for (const g of wallGroups) {
+      const layersSeen = new Set(g.hits.map((w) => w.layer)).size;
+      if (layersSeen < 5) continue; // seen on at least 5 sampled layers
+      const ang = g.angs.slice().sort((x, y) => x - y)[g.angs.length >> 1];
+      const stepMm = g.axis === 'y' ? pxMm : pyMm;
+      const spacing = stepMm / Math.tan(ang * Math.PI / 180);
+      const layerBoxes = [];
+      // highlight continuously between sampled layers of the same wall (up to 3 samples apart)
+      const hs = g.hits.slice().sort((x, y) => x.layer - y.layer);
+      for (let k = 0; k < hs.length; k++) {
+        const w = hs[k], nextL = k + 1 < hs.length ? hs[k + 1].layer : w.layer + sampleEvery;
+        const nb = k + 1 < hs.length ? hs[k + 1] : null;
+        const bridge = nb && nextL - w.layer <= 3 * sampleEvery;
+        const upto = bridge ? nextL : w.layer + sampleEvery;
+        for (let L = w.layer; L < Math.min(N, upto); L++) {
+          // the wall moves from layer to layer on a sloped part: interpolate between samples
+          const f = bridge ? (L - w.layer) / (nextL - w.layer) : 0, lerp = (a, b) => Math.round(a + (b - a) * f);
+          const b2 = bridge ? nb.box : w.box;
+          layerBoxes.push([L, lerp(w.box.x0, b2.x0), lerp(w.box.y0, b2.y0), lerp(w.box.x1, b2.x1), lerp(w.box.y1, b2.y1)]);
+        }
+      }
+      layerBoxes.sort((a, b) => a[0] - b[0]);
+      issues.push({ type: 'grid', first: g.first, last: Math.min(N - 1, g.last + sampleEvery - 1), bbox: g.bbox, layerBoxes, m: { angle: ang, spacing, length: g.lenMm, axis: g.axis, noAA, walls: new Set(g.hits.map((w) => w.side)).size } });
+    }
+
     const fmtG = (g) => (g >= 1000 ? (g / 1000).toFixed(g >= 10000 ? 0 : 1) + ' kg' : Math.round(g) + ' g');
     // describe + rank
     const fmt = (v, d) => (v >= 100 ? v.toFixed(0) : v.toFixed(d === undefined ? 1 : d));
@@ -2412,6 +2537,16 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
           g.text = `About ${fmt(g.m.area)} mm² of the underside, ${range}, is more than ${opts.supportReach} mm from any support and too flat to hold itself up. Add ${g.m.count} support${g.m.count > 1 ? 's' : ''} at the green markers, lowest first. Screen X, Y in mm: ${pts}${g.points.length > 6 ? ', …' : ''}.`;
           break;
         }
+        case 'grid': {
+          g.title = 'Lines on a wall (pixel grid)';
+          g.severity = g.m.noAA ? 2 : 1;
+          const along = g.m.axis === 'y' ? 'Y' : 'X';
+          g.text = `${g.m.walls > 1 ? 'Straight walls' : 'A straight wall'} (up to ${fmt(g.m.length, 0)} mm long), ${range}, ${g.m.walls > 1 ? 'run' : 'runs'} ${g.m.angle.toFixed(2)}° off the printer's ${along} axis. ` +
+            `The edge can't follow that exactly, so it jumps one pixel (${Math.round((g.m.axis === 'y' ? pxMm : pyMm) * 1000)} µm) every ${g.m.spacing >= 10 ? g.m.spacing.toFixed(0) : g.m.spacing.toFixed(1)} mm, and the jumps line up from layer to layer into ${g.m.spacing >= 0.5 ? 'visible vertical lines' : 'fine vertical lines'} on the wall${g.m.walls > 1 ? 's' : ''}. ` +
+            `To remove them, rotate the model about the vertical axis by ${g.m.angle.toFixed(2)}° so the wall${g.m.walls > 1 ? 's line' : ' lines'} up exactly with the axis (if the lines get closer together instead, rotate the other way)` +
+            (g.m.noAA ? ', or turn on anti-aliasing in the slicer to soften them.' : '. Anti-aliasing is already on, so they should be faint.');
+          break;
+        }
         case 'trap':
           g.title = 'Resin trap';
           g.severity = 3;
@@ -2424,6 +2559,10 @@ dialog .ft { padding: 12px 18px; display: flex; gap: 8px; justify-content: flex-
     if (issues.length > opts.maxIssues) { issues.length = opts.maxIssues; truncated = true; }
 
     const settings = checkSettings(h, idx, areaMm2, checksumBad);
+    if (litPixels > 0) {
+      const aa = h.antiAliasingLevel || 0;
+      if (noAA) settings.push({ severity: 2, title: 'Anti-aliasing is off', text: `None of the layers contains a single grey pixel, so every edge is a hard step between fully on and fully off pixels` + (aa > 1 ? ` (the file's header says anti-aliasing level ${aa}, but no anti-aliasing was applied to the layer images)` : '') + `. Turning anti-aliasing on in the slicer smooths walls and curves, and softens the lines on walls that are nearly lined up with the pixel grid.` });
+    }
     const skip = Math.min(N - 1, (h.bottomLayerCount || 0) + (h.transitionLayerCount || 0));
     let pk = skip; for (let i = skip + 1; i < N; i++) if (peelLoad[i] > peelLoad[pk]) pk = i;
     if (N > 1 && peelLoad[pk] > 0) {
@@ -2730,6 +2869,7 @@ const TYPES = {
   support:  { label: 'Add supports',   color: '#3ddc84' },
   overhang: { label: 'Overhangs',      color: '#ff8a3d' },
   jump:     { label: 'Area jumps',     color: '#6aa8ff' },
+  grid:     { label: 'Pixel-grid lines', color: '#ff7fbf' },
   log:      { label: 'Printer log',    color: '#e6ebf1' },
 };
 const OPT_INFO = [
@@ -2752,6 +2892,8 @@ const OPT_INFO = [
   ['cupMinArea', 'Suction cup minimum area (mm²)', 'Smallest hollow cross-section reported as a suction cup.', 0.5],
   ['cupMinDepth', 'Suction cup minimum depth (mm)', 'Ignore shallower hollows, such as the openings in a lattice raft.', 0.1],
   ['trapMinVolume', 'Resin trap minimum volume (mm³)', 'Smallest enclosed hollow reported as a resin trap.', 0.5],
+  ['gridMaxAngle', 'Pixel-grid lines: largest angle (°)', 'Check straight walls up to this far off the printer’s X/Y axes for stepping lines. 0 turns the check off.', 0.5],
+  ['gridMinLength', 'Pixel-grid lines: shortest wall (mm)', 'Only check straight walls at least this long.', 1],
   ['jumpMinArea', 'Area jump minimum (mm²)', 'Minimum increase in cured area from one layer to the next.', 10],
   ['jumpPct', 'Area jump minimum (%)', 'And the layer must grow by at least this percentage.', 5],
 ];
@@ -2955,10 +3097,11 @@ function renderList() {
         <button id="fitTime" title="Use this log's real timing for print-time estimates on this printer">Use this log's timing</button>
         <button id="dropLog">Remove log</button></div></div>`;
   }
-  if (r.profile || loadSavedProfile(S.machine)) {
-    const saved = loadSavedProfile(S.machine);
-    html += `<div class="section-h">Printer profile</div><div class="item setting"><div class="t">${escapeHtml(r.profile ? r.profile.name : S.machine)}</div><div class="d">${escapeHtml(saved ? 'Your fitted profile: ' + saved.source + '.' : (r.profile ? 'Built-in: ' + r.profile.source + '.' : ''))} Peel forces are in grams, from the printer's calibrated force sensor. Fit only from logs recorded after calibrating the sensor.</div>` +
-      (saved ? `<div class="d" style="margin-top:6px"><button id="resetProfile">Back to the built-in profile</button></div>` : '') + `</div>`;
+  const saved = loadSavedProfile(S.machine);
+  if (saved) {
+    // only shown for a profile fitted from your own printer logs, so it can be undone
+    html += `<div class="section-h">Printer profile</div><div class="item setting"><div class="t">${escapeHtml(saved.name || S.machine)}</div><div class="d">${escapeHtml(saved.source ? saved.source.charAt(0).toUpperCase() + saved.source.slice(1) + '.' : '')}</div>` +
+      `<div class="d" style="margin-top:6px"><button id="resetProfile">Back to the built-in profile</button></div></div>`;
   }
   if (r.settings.length) {
     html += `<div class="section-h">Print settings (${r.settings.length})</div>`;
@@ -3635,7 +3778,7 @@ function fitTimingFromLog() {
 
 // ---------------------------------------------------------------- 3D view
 const V3 = { on: false, renderer: null, scene: null, camera: null, controls: null, group: null, mesh: null, plate: null, layerPlane: null, clip: null, meshFile: null, meshThr: null, building: false };
-const TYPE_PRIORITY = ['island', 'trap', 'cup', 'support', 'weak', 'overhang'];
+const TYPE_PRIORITY = ['island', 'trap', 'cup', 'support', 'weak', 'overhang', 'grid'];
 
 function init3D() {
   if (V3.renderer) return true;
