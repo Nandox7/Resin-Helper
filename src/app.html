@@ -228,7 +228,7 @@ const OPT_INFO = [
   ['overhangMaxDist', 'Overhang distance (mm)', 'Flag new resin cured further than this from the layer below.', 0.1],
   ['overhangCheckMinArea', 'Overhang minimum new area (mm²)', 'Only measure overhang distance when a part grows by at least this much in one layer.', 0.1],
   ['peelMode', 'Peel model', '“measured” uses your printer profile fitted from printer logs (built in for the Saturn 4 Ultra). “tilt” / “lift” are generic estimates for other printers. Auto picks measured when a profile exists for the printer.', ['auto', 'measured', 'tilt', 'lift']],
-  ['plateTerm', 'Build-plate pull (measured model)', 'Include the extra pull in the first ~2 mm while the build plate is still close to the film.', ['on', 'off']],
+  ['plateTerm', 'Extra pull after the bottom layers (measured model)', 'Include the extra pull that follows the long bottom exposures and fades over the next few minutes.', ['on', 'off']],
   ['tiltAxis', 'Tilt peel direction', 'Which way the peel line sweeps across the screen. “Worst” uses the wider of the two, which is the safe choice if you are not sure.', ['worst', 'x', 'y']],
   ['minSafety', 'Minimum safety factor', 'Flag parts whose estimated support strength ÷ peel pull is below this.', 0.1],
   ['strengthFactor', 'Support strength calibration', '1 = uncalibrated default. Raise it if supports flagged as weak print fine; lower it if supports snap that were not flagged.', 0.05],
@@ -378,7 +378,7 @@ function renderSummary() {
     ['Lift', h.liftHeight > 0
       ? `${h.liftHeight.toFixed(1)} mm @ ${h.liftSpeed.toFixed(0)} mm/min`
       : `bottom ${h.bottomLiftHeight.toFixed(1)} mm @ ${h.bottomLiftSpeed.toFixed(0)} mm/min, then tilt only`],
-    ['Peel model', peelName + (S.opts.strengthFactor === 1 ? ', strength uncalibrated' : `, strength ×${S.opts.strengthFactor}`)],
+    ['Peel model', peelName + (res.peelMode === 'measured' ? ', in grams' : '') + (S.opts.strengthFactor === 1 ? (res.peelMode === 'measured' ? ', default support strength' : ', strength uncalibrated') : `, strength ×${S.opts.strengthFactor}`)],
     ['Print time', timeTxt],
     ['Checked in', `${res.seconds.toFixed(1)} s`],
   ];
@@ -445,7 +445,7 @@ function renderList() {
   }
   if (r.profile || loadSavedProfile(S.machine)) {
     const saved = loadSavedProfile(S.machine);
-    html += `<div class="section-h">Printer profile</div><div class="item setting"><div class="t">${escapeHtml(r.profile ? r.profile.name : S.machine)}</div><div class="d">${escapeHtml(saved ? 'Your fitted profile: ' + saved.source + '.' : (r.profile ? 'Built-in: ' + r.profile.source + '.' : ''))} Peel force is in the printer log's own uncalibrated units, so only relative values matter.</div>` +
+    html += `<div class="section-h">Printer profile</div><div class="item setting"><div class="t">${escapeHtml(r.profile ? r.profile.name : S.machine)}</div><div class="d">${escapeHtml(saved ? 'Your fitted profile: ' + saved.source + '.' : (r.profile ? 'Built-in: ' + r.profile.source + '.' : ''))} Peel forces are in grams, from the printer's calibrated force sensor. Fit only from logs recorded after calibrating the sensor.</div>` +
       (saved ? `<div class="d" style="margin-top:6px"><button id="resetProfile">Back to the built-in profile</button></div>` : '') + `</div>`;
   }
   if (r.settings.length) {
@@ -885,46 +885,66 @@ function splitCsv(line) {
   return out;
 }
 
-function parsePrinterLog(text) {
+// The printer's own `layer` column can't be trusted (each release summary is written on the next
+// layer's row, and late in long prints most rows say "layer 1"). Layers are rebuilt from the
+// sequence of events instead: each exposure's first row carries the print height (z_ret_mm),
+// which gives the layer; a release summary belongs to the latest exposure; wait rows to the next.
+function parsePrinterLog(text, layerHeight) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim().length);
   if (lines.length < 3) throw new Error('This log is empty.');
   const head = splitCsv(lines[0]).map((x) => x.trim());
   const col = (n) => head.indexOf(n);
-  const need = ['t_s', 'layer', 'phase', 'g', 'dl_peak_g'];
-  for (const n of need) if (col(n) < 0) throw new Error('This CSV is not a printer log Resin Helper understands (no “' + n + '” column).');
-  const iT = col('t_s'), iL = col('layer'), iP = col('phase'), iG = col('g'), iPk = col('dl_peak_g'), iK = col('sep_kind'), iV = col('rel_v1');
-  const rows = [];
+  for (const n of ['t_s', 'phase', 'g', 'dl_peak_g']) if (col(n) < 0) throw new Error('This CSV is not a printer log Resin Helper understands (no “' + n + '” column).');
+  const iT = col('t_s'), iP = col('phase'), iG = col('g'), iPk = col('dl_peak_g'), iK = col('sep_kind'), iV = col('rel_v1'), iZ = col('z_ret_mm');
+  const lh = layerHeight > 0 ? layerHeight : 0.05;
+  const byL = new Map();
+  let t0 = NaN, tLast = NaN, seq = -1, cur = -1, prev = '', cycleStart = NaN, pendingWait = [];
   for (let k = 1; k < lines.length; k++) {
     const f = splitCsv(lines[k]);
     const t = parseFloat(f[iT]);
     if (!isFinite(t)) continue; // the description row
-    rows.push({ t, L: f[iL] === '' ? -1 : parseInt(f[iL], 10), ph: f[iP], g: parseFloat(f[iG]), pk: parseFloat(f[iPk]), kind: iK >= 0 ? f[iK] : '', v: iV >= 0 ? parseFloat(f[iV]) : NaN });
+    if (isNaN(t0)) t0 = t;
+    tLast = t;
+    const ph = f[iP], g = parseFloat(f[iG]);
+    if (ph === 'wait') {
+      if (prev !== 'wait' && isNaN(cycleStart)) cycleStart = t;
+      if (isFinite(g)) pendingWait.push(g);
+    }
+    if (ph === 'exposure' && prev !== 'exposure') {
+      const z = iZ >= 0 ? parseFloat(f[iZ]) : NaN;
+      cur = isFinite(z) ? Math.round(z / lh) - 1 : seq + 1;
+      seq = cur;
+      byL.set(cur, { first: isFinite(cycleStart) ? cycleStart : t, wait: pendingWait, peak: NaN, speed: NaN, kind: '' });
+      pendingWait = []; cycleStart = NaN;
+    }
+    const pk = parseFloat(f[iPk]);
+    if (isFinite(pk) && cur >= 0) {
+      const d = byL.get(cur);
+      d.peak = pk; d.kind = iK >= 0 ? f[iK] : ''; d.speed = iV >= 0 ? parseFloat(f[iV]) : NaN;
+    }
+    prev = ph;
   }
-  let maxL = -1; for (const r of rows) if (r.L > maxL) maxL = r.L;
-  if (maxL < 0) throw new Error('The log has no layers.');
-  let tEnd = -Infinity; for (const r of rows) if (r.L === maxL && r.t > tEnd) tEnd = r.t;
-  const n = maxL + 1, t0 = rows[0].t;
+  if (!byL.size) throw new Error('No exposures found in this log.');
+  const n = Math.max(...byL.keys()) + 1;
   const first = new Float64Array(n).fill(NaN), peak = new Float64Array(n).fill(NaN), speed = new Float64Array(n).fill(NaN);
-  const waits = Array.from({ length: n }, () => []);
-  for (const r of rows) {
-    if (r.t > tEnd || r.L < 0) continue; // rows after the last layer are the printer resetting
-    if (isNaN(first[r.L])) first[r.L] = r.t;
-    if (isFinite(r.pk) && r.kind !== 'nopeel') peak[r.L] = r.pk;
-    if (isFinite(r.v)) speed[r.L] = r.v;
-    if (r.ph === 'wait' && isFinite(r.g)) waits[r.L].push(r.g);
+  const waitG = new Float64Array(n).fill(NaN), waitSpread = new Float64Array(n).fill(NaN);
+  const med = (a) => { const b = [...a].sort((x, y) => x - y); return b[b.length >> 1]; };
+  for (const [L, d] of byL) {
+    if (L < 0) continue;
+    first[L] = d.first;
+    if (d.kind !== 'nopeel' && d.peak > 0) peak[L] = d.peak;
+    speed[L] = d.speed;
+    if (d.wait.length) { waitG[L] = med(d.wait); waitSpread[L] = Math.max(...d.wait) - Math.min(...d.wait); }
   }
-  const med = (a) => { if (!a.length) return NaN; const b = [...a].sort((x, y) => x - y); return b[b.length >> 1]; };
-  const waitG = Float64Array.from(waits, med);
-  // how much the plate force moves within one wait: large while the resin is still settling
-  const waitSpread = Float64Array.from(waits, (a) => (a.length ? Math.max(...a) - Math.min(...a) : NaN));
   const lastDur = n > 1 && isFinite(first[n - 1]) && isFinite(first[n - 2]) ? first[n - 1] - first[n - 2] : 8;
-  return { n, first, peak, speed, waitG, waitSpread, startT: t0, duration: (tEnd - t0) + Math.max(0, lastDur - (tEnd - first[n - 1])) };
+  const end = isFinite(first[n - 1]) ? first[n - 1] + lastDur : tLast;
+  return { n, first, peak, speed, waitG, waitSpread, startT: t0, duration: end - t0 };
 }
 
 async function loadLog(file) {
   if (!S.res) { alert('Open the .goo / .ctb file of this print first, then load its printer log.'); return; }
   try {
-    const L = parsePrinterLog(await file.text());
+    const L = parsePrinterLog(await file.text(), S.res.header.layerHeight);
     L.name = file.name;
     S.log = L;
     attachLog(true);
@@ -944,7 +964,7 @@ function attachLog(refresh) {
   const r = S.res, L = S.log, h = r.header, N = h.layerCount;
   r.issues = r.issues.filter((i) => i.type !== 'log');
   L.peakU = new Float64Array(N).fill(NaN);
-  for (let l = 0; l < Math.min(N, L.n); l++) if (L.peak[l] > 0) L.peakU[l] = L.peak[l] / 1000; // log grams → model units
+  for (let l = 0; l < Math.min(N, L.n); l++) if (L.peak[l] > 0) L.peakU[l] = L.peak[l]; // grams, like the model
   const nb = h.bottomLayerCount || 0, nt = h.transitionLayerCount || 0;
   const steady = Math.max(nb + nt + 1, 50);
   const A = [], B = [], As = [], Bs = [];
@@ -1003,56 +1023,73 @@ function attachLog(refresh) {
   L.summary = `${matched} Measured peel force vs the estimate: rank correlation ${isFinite(c1) ? c1.toFixed(2) : '—'}` +
     (isFinite(c2) ? ` (${c2.toFixed(2)} once the build plate is clear of the film)` : '') +
     `; the log reads ${scale.toFixed(2)}× the estimate on average. The print took ${hm(L.duration)}` + (est ? `; estimated ${est}` : '') + (h.printTime ? `; slicer said ${hm(h.printTime)}` : '') + '.' +
-    (groups.length ? ` ${groups.length} unusual moment${groups.length > 1 ? 's' : ''} added to the list.` : ' Nothing unusual found.');
+    (groups.length ? ` ${groups.length} unusual moment${groups.length > 1 ? 's' : ''} added to the list.` : ' Nothing unusual found.')
+    + (r.peelMode === 'measured' && (scale > 1.5 || scale < 0.67) ? ` The log reads ${scale.toFixed(1)}× the estimate: if this print was made before the force sensor was calibrated, don't fit the peel model from it.` : '');
   if (refresh) { S.sel = -1; indexIssues(); renderSummary(); renderChips(); renderList(); drawChart(); draw(); colorMesh(); }
 }
 
-// Fit the measured peel model: force ≈ base + kArea·area + kEdge·edgeY + plateA·exp(−Z/λ).
+// Fit the measured peel model:
+//   force ≈ slow · (base + kArea·area + kEdge·edgeY + plateA·exp(−t/τ))
+// t = seconds since the first normal-exposure layer (from the log's own clock), slow = factor for
+// layers peeled at the printer's slower tilt speed (1 for the rest).
 function fitPeelFromLog() {
-  const r = S.res, L = S.log, h = r.header, N = h.layerCount;
-  const nb = h.bottomLayerCount || 0, nt = h.transitionLayerCount || 0;
+  const r = S.res, L = S.log, h = r.header, N = Math.min(h.layerCount, L.n);
+  const L0 = r.normalFrom || 0;
+  const sp = []; for (let l = 0; l < N; l++) if (isFinite(L.speed[l])) sp.push(L.speed[l]);
+  sp.sort((a, b) => a - b);
+  const usual = sp.length ? sp[sp.length >> 1] : NaN;
   const rows = [];
-  for (let l = nb + nt + 1; l < Math.min(N, L.n); l++) if (L.peakU[l] > 0) rows.push([r.areaMm2[l], r.layerEdgeY[l], r.index.posZ[l], L.peakU[l]]);
+  for (let l = L0; l < N; l++) {
+    if (!(L.peakU[l] > 0) || !isFinite(L.first[l]) || !isFinite(L.first[L0])) continue;
+    const slowL = isFinite(L.speed[l]) && isFinite(usual) && L.speed[l] < usual * 0.9;
+    rows.push([r.areaMm2[l], r.layerEdgeY[l], L.first[l] - L.first[L0], slowL, L.peakU[l]]);
+  }
   if (rows.length < 30) { alert('Not enough layers with a measured peel force to fit the model.'); return; }
-  // least squares with non-negative coefficients (drop any that come out negative and refit)
-  const solve = (feat) => {
-    let act = feat[0].map((_, j) => j);
+  const anySlow = rows.some((q) => q[3]);
+  // least squares on relative error (log-like weighting via 1/y), non-negative coefficients
+  const solve = (tau, slow) => {
+    let act = [0, 1, 2, 3];
     for (let guard = 0; guard < 5; guard++) {
       const k = act.length, M = Array.from({ length: k }, () => new Float64Array(k + 1));
-      for (let i = 0; i < feat.length; i++) for (let a = 0; a < k; a++) {
-        const fa = feat[i][act[a]];
-        for (let b = 0; b < k; b++) M[a][b] += fa * feat[i][act[b]];
-        M[a][k] += fa * rows[i][3];
+      for (const q of rows) {
+        const sf = q[3] ? slow : 1, y = q[4], w = 1 / (y * y);
+        const fr = [sf, sf * q[0], sf * q[1], sf * Math.exp(-q[2] / tau)];
+        for (let a = 0; a < k; a++) {
+          for (let b = 0; b < k; b++) M[a][b] += w * fr[act[a]] * fr[act[b]];
+          M[a][k] += w * fr[act[a]] * y;
+        }
       }
-      for (let c = 0; c < k; c++) { // Gauss–Jordan
+      for (let c = 0; c < k; c++) {
         let p = c; for (let q = c + 1; q < k; q++) if (Math.abs(M[q][c]) > Math.abs(M[p][c])) p = q;
         [M[c], M[p]] = [M[p], M[c]];
         const d = M[c][c] || 1e-12;
         for (let q = 0; q <= k; q++) M[c][q] /= d;
         for (let q2 = 0; q2 < k; q2++) if (q2 !== c) { const f = M[q2][c]; for (let q = 0; q <= k; q++) M[q2][q] -= f * M[c][q]; }
       }
-      const coef = new Array(feat[0].length).fill(0); act.forEach((j, a) => coef[j] = M[a][k]);
+      const coef = [0, 0, 0, 0]; act.forEach((j, a) => coef[j] = M[a][k]);
       const neg = act.filter((j) => coef[j] < 0);
       if (!neg.length) {
-        let sse = 0; for (let i = 0; i < feat.length; i++) { let p = 0; for (let j = 0; j < coef.length; j++) p += coef[j] * feat[i][j]; sse += (p - rows[i][3]) ** 2; }
+        let sse = 0;
+        for (const q of rows) { const sf = q[3] ? slow : 1; const pr = sf * (coef[0] + coef[1] * q[0] + coef[2] * q[1] + coef[3] * Math.exp(-q[2] / tau)); sse += ((pr - q[4]) / q[4]) ** 2; }
         return { coef, sse };
       }
       act = act.filter((j) => !neg.includes(j));
-      if (!act.length) break;
+      if (!act.length) return null;
     }
     return null;
   };
   let best = null;
-  for (let lam = 0.1; lam <= 4.0001; lam += 0.02) {
-    const res = solve(rows.map((q) => [1, q[0], q[1], Math.exp(-q[2] / lam)]));
-    if (res && (!best || res.sse < best.sse)) best = { ...res, lam };
+  for (let tau = 20; tau <= 900; tau *= 1.04) {
+    for (let slow = anySlow ? 0.3 : 1; slow <= (anySlow ? 1.2 : 1) + 1e-9; slow += 0.02) {
+      const res = solve(tau, slow);
+      if (res && (!best || res.sse < best.sse)) best = { ...res, tau, slow };
+    }
   }
   if (!best) { alert('Could not fit the model to this log.'); return; }
   const [base, kArea, kEdge, plateA] = best.coef;
   const prof = currentProfile();
-  prof.peel = { base, kArea, kEdge, plateA, plateLambda: best.lam };
+  prof.peel = { units: 'g', base, kArea, kEdge, plateA, plateTau: best.tau, slowFactor: best.slow };
   prof.source = `fitted from ${L.name} (${new Date().toLocaleDateString()})`;
-  if (!prof.timing) prof.timing = null;
   saveProfile(S.machine, prof);
   S.opts.profile = prof; S.opts.peelMode = 'auto';
   runAnalysis();

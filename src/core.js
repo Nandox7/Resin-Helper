@@ -574,11 +574,14 @@
   const STRENGTH_BASE = {
     tilt: 13,    // index per mm of peel-line width, per mm² of support  (SF≈1 ≈ 20 mm wide part on 1.5 mm²)
     lift: 3700,  // suction index per mm² of support (SF≈1 ≈ Ø20 mm disc on 1.5 mm² at the reference speed)
-    measured: 0.9, // printer-log units per mm² of support (SF≈1 ≈ 20 mm wide compact part on 1.5 mm²)
+    measured: 280, // grams per mm² of support (≈2.7 MPa): lower bound from the MG996R lid v3 print, which came
+                   // out perfect although its most thinly held part needed ≈277 g/mm² with this model
   };
 
-  // Printer profiles measured from printer logs. Peel loads are in the log's own (uncalibrated)
-  // force units: only their relative size matters. Per part: kArea·area + kEdge·(edge length along
+  // Printer profiles measured from printer logs. Peel loads are in grams (calibrated force sensor).
+  // Layers before timing.slowLayers peel at the printer's slower tilt speed: pull × slowFactor.
+  // The extra pull after the long bottom exposures (plateA) fades with time (plateTau, s) counted
+  // from the first layer printed at normal exposure. Per part: kArea·area + kEdge·(edge length along
   // screen Y). Whole layer adds a constant baseline and a pull from the build plate being close to
   // the film, fading with height: plateA·exp(−Z/plateLambda).
   // Timing: extra seconds per layer on top of the file's own exposure and wait-before-cure.
@@ -586,8 +589,8 @@
     {
       match: /saturn 4 ultra/i,
       name: 'Elegoo Saturn 4 Ultra',
-      source: 'measured: MG996R lid v3 printer log, 14 Dec 2026',
-      peel: { base: 1.91, kArea: 0.0019, kEdge: 0.0187, plateA: 173, plateLambda: 0.63 },
+      source: 'measured: MG996R lid v3 + v4 printer logs (v4 with the calibrated force sensor), 14 Dec 2026',
+      peel: { units: 'g', base: 226, kArea: 3.957, kEdge: 3.37, plateA: 35486, plateTau: 163.8, slowFactor: 0.521 },
       timing: { startup: 126, bottom: 52, transition: 19.5, slow: 8.6, slowLayers: 50, normal: 4.5 },
     },
   ];
@@ -597,18 +600,32 @@
     return BUILTIN_PROFILES.find((p) => p.match.test(ident)) || null;
   }
 
+  // First layer printed at the normal exposure: the end of the bottom (burn-in) and transition
+  // layers, read from the file's own per-layer exposure times, so any layer counts work.
+  function firstNormalLayer(h, idx) {
+    const N = h.layerCount, normal = h.exposureTime > 0 ? h.exposureTime : idx.exposure[N - 1];
+    let fromFile = N - 1;
+    for (let L = 1; L < N; L++) if (idx.exposure[L] <= normal * 1.05 + 0.01) { fromFile = L; break; }
+    // printers recompute the transition steps from the header's counts (the Saturn 4 Ultra reached
+    // normal exposure one layer later than the file's own per-layer values), so take the later one
+    const fromHeader = (h.bottomLayerCount || 0) + (h.transitionLayerCount || 0);
+    return Math.min(N - 1, Math.max(fromFile, fromHeader));
+  }
+
   // Print time: file's exposure + wait-before-cure per layer, plus the printer's own overheads.
   function estimateTime(h, idx, timing) {
     if (!timing) return null;
     const N = h.layerCount, nb = h.bottomLayerCount || 0, nt = h.transitionLayerCount || 0;
     let t = timing.startup || 0;
     const parts = { startup: t, bottom: 0, transition: 0, slow: 0, normal: 0 };
+    const start = new Float64Array(N);
     for (let L = 0; L < N; L++) {
+      start[L] = t;
       const cat = L < nb ? 'bottom' : L < nb + nt ? 'transition' : L < (timing.slowLayers || 0) ? 'slow' : 'normal';
       const dt = (idx.exposure[L] || 0) + (idx.waitBeforeCure[L] || 0) + (idx.waitAfterCure[L] || 0) + (idx.waitAfterLift[L] || 0) + (timing[cat] || 0);
       parts[cat] += dt; t += dt;
     }
-    return { seconds: t, parts };
+    return { seconds: t, parts, start };
   }
 
   // Tilt release: the film comes away along a line sweeping across the layer, so the peak
@@ -754,6 +771,10 @@
     if (peelMode === 'measured' && !(profile && profile.peel)) peelMode = /ultra|tilt/.test(ident) ? 'tilt' : 'lift';
     const PP = peelMode === 'measured' ? profile.peel : null;
     const plateOn = opts.plateTerm !== 'off';
+    const time = estimateTime(h, idx, profile && profile.timing);
+    const normalFrom = firstNormalLayer(h, idx);
+    // seconds since the first normal-exposure layer started (from the time model, or 8 s per layer)
+    const sinceBottom = (L) => (time ? time.start[L] - time.start[normalFrom] : (L - normalFrom) * 8);
     const layerEdgeY = new Float32Array(N), platePull = new Float32Array(N);
     const grid = peelMode === 'lift' ? new SuctionGrid(W, H, pxMm, pyMm, opts.cellMm) : null;
     const strengthK = STRENGTH_BASE[peelMode] * opts.strengthFactor;
@@ -847,13 +868,20 @@
         const edge = new Float64Array(S.nc);
         for (let i = 0; i < R.n; i++) edge[S.comp[i]] += 2 * pyMm;
         load = new Float64Array(S.nc);
+        const slow = PP.slowFactor > 0 && profile.timing && L < (profile.timing.slowLayers || 0) ? PP.slowFactor : 1;
         let tl = PP.base, te = 0;
         for (let c = 0; c < S.nc; c++) {
-          load[c] = PP.kArea * S.area[c] * pxArea + PP.kEdge * edge[c];
+          load[c] = slow * (PP.kArea * S.area[c] * pxArea + PP.kEdge * edge[c]);
           tl += load[c]; te += edge[c];
         }
+        tl = PP.base * slow + (tl - PP.base);
         const z = idx.posZ[L] || (L + 1) * lh;
-        platePull[L] = plateOn && PP.plateA > 0 && PP.plateLambda > 0 ? PP.plateA * Math.exp(-z / PP.plateLambda) : 0;
+        // Extra pull after the long bottom exposures, fading with time once normal layers start
+        // (older profiles: fading with height, plateLambda).
+        if (!plateOn || !(PP.plateA > 0)) platePull[L] = 0;
+        else if (PP.plateTau > 0) platePull[L] = slow * PP.plateA * Math.exp(-Math.max(0, sinceBottom(L)) / PP.plateTau);
+        else if (PP.plateLambda > 0) platePull[L] = PP.plateA * Math.exp(-z / PP.plateLambda);
+        else platePull[L] = 0;
         peelLoad[L] = tl + platePull[L];
       } else if (peelMode === 'tilt') {
         const t = tiltLoads(R, S, pxMm, pyMm, W, loadMinPx, opts.tiltAxis);
@@ -1023,6 +1051,7 @@
       for (const it of supportCoverage(buf, h, idx, mb, opts, strict)) issues.push(it);
     }
 
+    const fmtG = (g) => (g >= 1000 ? (g / 1000).toFixed(g >= 10000 ? 0 : 1) + ' kg' : Math.round(g) + ' g');
     // describe + rank
     const fmt = (v, d) => (v >= 100 ? v.toFixed(0) : v.toFixed(d === undefined ? 1 : d));
     const z = (l) => (idx.posZ[l] || l * lh).toFixed(2);
@@ -1041,11 +1070,11 @@
           g.title = 'Weak support';
           g.severity = g.m.minSf < opts.minSafety * 0.4 ? 3 : 2;
           const why = peelMode === 'measured'
-            ? `the peel pull on this part reaches about ${g.m.load.toFixed(2)} units on your printer's measured scale`
+            ? `the peel pull on this part reaches about ${fmtG(g.m.load)}`
             : peelMode === 'tilt'
               ? `the tilt peel pulls across up to ${fmt(g.m.load, 1)} mm of this part`
               : `the lift suction on this part reaches a load index of ${fmt(g.m.load, 0)}`;
-          g.text = `Estimated safety factor ${g.m.minSf.toFixed(2)}× (below ${opts.minSafety}×), ${range}: ${why}, but at its narrowest it is held by only about ${fmt(g.m.minSupport, 2)} mm² of support. The tips may snap or the part may tear off. Add more or thicker supports.${opts.strengthFactor === 1 ? ' (Uncalibrated estimate.)' : ''}`;
+          g.text = `Estimated safety factor ${g.m.minSf.toFixed(2)}× (below ${opts.minSafety}×), ${range}: ${why}, but at its narrowest it is held by only about ${fmt(g.m.minSupport, 2)} mm² of support. The tips may snap or the part may tear off. Add more or thicker supports.${opts.strengthFactor === 1 ? (peelMode === 'measured' ? ' (Peel pull measured for this printer; support strength is a default based on what your earlier prints held.)' : ' (Uncalibrated estimate.)') : ''}`;
           break;
         }
         case 'overhang':
@@ -1087,13 +1116,15 @@
     if (N > 1 && peelLoad[pk] > 0) {
       const plateShare = peelLoad[pk] > 0 ? platePull[pk] / peelLoad[pk] : 0;
       settings.push({ severity: 1, title: 'Highest peel load', text: `Layer ${pk} (Z ${(idx.posZ[pk] || 0).toFixed(2)} mm) has the strongest estimated peel pull above the bottom layers${peelMode === 'tilt' ? ` (peel line ${peelLoad[pk].toFixed(1)} mm wide)` : ''}` +
-        (plateShare > 0.5 ? `, mostly because the build plate is still close to the film there (the first ~${(3 * PP.plateLambda).toFixed(1)} mm pull hardest on this printer). The support bases just above the raft take this load.` : '.') + ' If prints fail, check this height first.' });
+        (peelMode === 'measured' ? ` (about ${fmtG(peelLoad[pk])})` : '') +
+        (plateShare > 0.5 ? (PP.plateTau > 0
+          ? `, mostly from the extra pull that follows the long bottom exposures: it fades over the first ~${Math.round(3 * PP.plateTau / 60)} minutes after layer ${normalFrom}, the first at normal exposure. The support bases just above the raft take this load.`
+          : `, mostly because the build plate is still close to the film there (the first ~${(3 * PP.plateLambda).toFixed(1)} mm pull hardest on this printer). The support bases just above the raft take this load.`) : '.') + ' If prints fail, check this height first.' });
     }
-    const time = estimateTime(h, idx, profile && profile.timing);
     return {
       header: h, opts,
       index: { codec: idx.codec, dataOff: idx.dataOff, dataLen: idx.dataLen, posZ: idx.posZ, exposure: idx.exposure, waitBeforeCure: idx.waitBeforeCure, waitAfterCure: idx.waitAfterCure, waitAfterLift: idx.waitAfterLift },
-      areaMm2, issues, settings, truncated, bridges, peelMode, peelLoad, minSafety, layerEdgeY, platePull, time,
+      areaMm2, issues, settings, truncated, bridges, normalFrom, peelMode, peelLoad, minSafety, layerEdgeY, platePull, time,
       profile: profile ? { name: profile.name, source: profile.source, peel: profile.peel, timing: profile.timing } : null, modelBox: mb.l0 < 0 ? null : mb,
       pixelMm: [pxMm, pyMm], seconds: (Date.now() - t0) / 1000,
     };

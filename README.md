@@ -51,30 +51,36 @@ All of these limits can be changed under **Thresholds**. **Download report** sav
 
 ## Peel force estimate
 
-- **Measured profile (Saturn 4 Ultra, built in):** fitted from a real printer log of your MG996R lid. Per part, the pull is a little area plus mostly edge length along the screen's Y direction, since the film peels edge-first. The whole layer adds a constant baseline and an extra pull while the build plate is still close to the film. That extra pull fades with height, roughly halving every 0.45 mm, and is negligible above ~2 mm. In the test print it made the top of the raft and the support bases the most stressed layers. You can switch that term off under **Thresholds** if a print without a raft shows it's really sensor drift. On the log it came from, the model tracks the measured force with a rank correlation of 0.78 (0.72 once the build plate is clear of the film).
-- **Units:** the printer's force sensor isn't calibrated, so forces are in the log's own units, and only relative values mean anything. The safety factor turns them into a margin using the support-strength calibration.
-- **Other printers:** **tilt** (generic: widest cross-section along the peel line) and **lift** (generic: suction from resin flowing back into the gap, solved on a 0.4 mm grid). These are rough until fitted from a log of that printer.
-- **Safety factor** = support strength ÷ peel pull. **Support strength calibration** under **Thresholds** is still a rough default: raise it if flagged supports keep printing fine, lower it if supports snap without being flagged.
+- **Measured profile (Saturn 4 Ultra, built in), in grams:** fitted jointly to the printer logs of the MG996R lid v3 and v4. v4 was recorded after calibrating the force sensor; v3's older readings convert with a factor of 0.25. Per part, the pull is about 4.0 g per mm² of area plus 3.4 g per mm of edge length along the screen's Y direction, plus a baseline of about 230 g for the whole layer. On top of that:
+  - **Extra pull after the bottom layers:** about 35 kg right after the long bottom exposures, fading with time: it halves roughly every 2 minutes (τ ≈ 164 s), counted from the first layer printed at normal exposure. The app finds that layer itself from the file. It uses the bottom and transition layer counts and each layer's exposure, and takes the later of the two, because the printer recomputes the transition steps from the counts. In your files that's layer 9. Fitting by time matched the logs better than fitting by height. The top of the raft and the support bases above it are the most stressed layers (about 18–20 kg, against about 1–1.2 kg in steady printing). You can switch this term off under **Thresholds**.
+  - **Tilt speed:** the printer peels the first 50 layers at 36°/s and the rest at 72°/s. At the slower speed the pull is about 0.52× as strong. At layer 50 the measured force jumps by about 50% in both logs.
+  - **Accuracy:** typically within about 6.5% on both logs, in steady printing and in the first layers alike (rank correlation 0.80 and 0.87).
+- **Safety factor** = support strength ÷ peel pull. Support strength defaults to 280 g per mm² of support cross-section (≈2.7 MPa). That's a lower bound from the v3 print, which came out perfect although its most thinly held part (around Z 9.4 mm) needed about 277 g/mm². v3 now sits at 1.02×, v4 at 1.07×, the original lid at 1.67× and the deliberately under-supported lid at 0.22×. Adjust **Support strength calibration** under **Thresholds** as you learn more: raise it if flagged supports keep printing fine, lower it if supports snap without being flagged.
+- **Other printers:** **tilt** (generic: widest cross-section along the peel line) and **lift** (generic: suction from resin flowing back into the gap, solved on a 0.4 mm grid). These are rough, in their own units, until fitted from a log of that printer.
 
 **About the suggested points:** coordinates are the printer's screen X/Y in mm plus the print height Z, not Lychee's model coordinates, so use the markers in the 3D view as a visual guide when placing supports in Lychee. Defaults were tuned so that your Lychee-supported MG996R lid gives no suggestions and the version with supports removed gets suggestions where the lattice was taken out.
 
 ## Printer logs
 
-If your printer writes a CSV log of each print (the Saturn 4 Ultra log with columns such as `layer`, `phase`, `g` and `dl_peak_g`), load it with **Load printer log** after opening the print's `.goo`, or drop the `.csv` onto the page. The app then:
+If your printer writes a CSV log of each print (the Saturn 4 Ultra log with columns such as `phase`, `g`, `dl_peak_g` and `z_ret_mm`), load it with **Load printer log** after opening the print's `.goo`, or drop the `.csv` onto the page.
+
+The printer's own `layer` column isn't reliable. Each layer's peel summary is written on the next layer's row, and in long prints most rows end up labelled "layer 1". So the app works out the layers itself: each exposure logs its print height, which gives the layer, and each peel summary belongs to the exposure before it.
+
+The app then:
 
 - shows the measured peel force as dots on the chart, next to the estimate (orange line, log scale);
 - checks that the log's layer count matches the file, and compares measured with estimated force and actual with estimated print time;
 - adds **Printer log** notes to the problem list for unusual moments: a peel that came free unusually easily, an unusually strong peel, or a sudden jump in the force on the plate between layers (often a part or support breaking off). The plate-force check is reliable only once the plate is clear of the film: below ~10 mm the force swings too much while the resin settles. On the test log it caught a jump of 150 units but not one of 60;
-- **Fit peel model to this log** and **Use this log's timing** refit your printer's profile and remember it in this browser (per printer name). **Back to the built-in profile** undoes it.
+- **Fit peel model to this log** and **Use this log's timing** refit your printer's profile and remember it in this browser (per printer name). **Back to the built-in profile** undoes it. Fit only from logs recorded after calibrating the force sensor, since the model works in grams. If a log reads far off the estimate (an uncalibrated v3-style log reads about 4×), the summary warns you. A single log fits that print closely, but the built-in profile, fitted to two prints, is likely to generalise better.
 
 ## Print time
 
-The estimate adds up each layer's own exposure and wait times from the file (so it follows whatever resin profile the file was sliced with) plus the printer's own extra time per layer: start-up, burn-in, transition, the slow-peel first layers and normal layers. For the Saturn 4 Ultra these come from the test log. A normal layer takes 4.5 s on top of its exposure and wait, so 8 s in total at 2.5 s exposure and 1 s wait. The first 50 layers peel at half speed. On the test print the estimate was 1 h 56 min against 1 h 57 min actual (Lychee said 1 h 47 min). In Lychee's *Print Time Override*, about **120 s** per burn-in layer and **8 s** per normal layer reproduce that total.
+The estimate adds up each layer's own exposure and wait times from the file (so it follows whatever resin profile the file was sliced with) plus the printer's own extra time per layer: start-up, burn-in, transition, the slow-peel first layers and normal layers. For the Saturn 4 Ultra these come from the printer logs. A normal layer takes 4.5 s on top of its exposure and wait, so 8 s in total at 2.5 s exposure and 1 s wait. The first 50 layers peel at half speed. On the v3 print the estimate was 1 h 56 min against 1 h 57 min actual, and on v4 1 h 56 min against 1 h 56 min (Lychee said 1 h 47 min for both). In Lychee's *Print Time Override*, about **120 s** per burn-in layer and **8 s** per normal layer reproduce that total.
 
 ## Limits of this prototype
 
 - The `.goo` reader has been checked against real Lychee exports. The `.ctb` reader follows the open catibo specification and gives identical results to the `.goo` reader on the sample print, but hasn't been tried on a real Chitubox or Lychee `.ctb` export yet. If one fails to open or looks wrong, send me the file or the error message.
-- The peel estimate for the Saturn 4 Ultra is fitted from a single printer log of one model, with an uncalibrated force sensor and no resin-temperature data. Support strength is still a rough default. Treat weak-support and overhang warnings as "worth a look", not as proof the print will fail. Each printer log you fit makes the estimate better.
+- The peel estimate for the Saturn 4 Ultra is fitted from two prints of one model, with no resin-temperature data (the vat heater was off). Support strength is still a rough default. Treat weak-support and overhang warnings as "worth a look", not as proof the print will fail. Each printer log you fit makes the estimate better.
 - A hollow is only detected when its walls are fully closed in each layer, and only pixels at grey level 128 or above count as cured.
 
 ## Files
@@ -87,3 +93,4 @@ The estimate adds up each layer's own exposure and wait times from the file (so 
 - `tools/make_test_ctb.py` – writes the same sample as an unencrypted `.ctb`
 - `tools/test_core.js` – runs the checks from the command line: `node tools/test_core.js file.goo`
 - `tools/diff_goo.js` – shows where two exports of the same model differ: `node tools/diff_goo.js a.goo b.goo`
+- `tools/parse_log.py` – reads a Saturn 4 Ultra printer log into one row per layer (same layer matching as the app), for your own analysis in Python
